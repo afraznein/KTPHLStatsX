@@ -36,13 +36,23 @@
 --   the UNIQUE build fails the build with ER_DUP_ENTRY; re-running the file then
 --   finishes the job.
 --
--- EXISTING DUPLICATES: deleted, keeping the lowest id per key. A retried
---   duplicate is the only way two rows can share a key, so nothing real is lost.
---   Count them first if you want the figure:
+-- EXISTING DUPLICATES: a row is deleted only when an earlier row has the same
+--   key AND the same hit (attacker, victim, weapon, damage, game_time, epoch),
+--   which is what a retried write leaves. An older producer could restart its
+--   sequence inside a half (a context that closed and reopened, or a server
+--   restart), so two DIFFERENT hits can share a key. Those are kept, and the
+--   UNIQUE build then fails with ER_DUP_ENTRY instead of deleting a real hit.
+--   Run this first; it must return 0 for the build to succeed:
 --
---   SELECT COUNT(*) - COUNT(DISTINCT server_id, producer_match_id, producer_half, producer_sequence)
---   FROM ktp_damage_events
---   WHERE producer_match_id IS NOT NULL AND producer_sequence <> 0;
+--   SELECT COUNT(*) FROM (
+--     SELECT server_id, producer_match_id, producer_half, producer_sequence
+--     FROM ktp_damage_events
+--     WHERE producer_match_id IS NOT NULL AND producer_sequence <> 0
+--     GROUP BY server_id, producer_match_id, producer_half, producer_sequence
+--     HAVING COUNT(DISTINCT attacker_id, victim_id, weapon, damage, game_time, event_epoch) > 1
+--   ) collided;
+--
+--   A non-zero answer is a ruling, not a re-run: those groups hold real hits.
 
 SET @done := (SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='ktp_damage_events' AND INDEX_NAME='uniq_damage_producer_sequence');
 
@@ -56,6 +66,12 @@ INNER JOIN ktp_damage_events t2
    AND t1.producer_match_id = t2.producer_match_id
    AND t1.producer_half = t2.producer_half
    AND t1.producer_sequence = t2.producer_sequence
+   AND t1.attacker_id = t2.attacker_id
+   AND t1.victim_id = t2.victim_id
+   AND t1.weapon = t2.weapon
+   AND t1.damage = t2.damage
+   AND t1.game_time = t2.game_time
+   AND t1.event_epoch <=> t2.event_epoch
    AND t1.id > t2.id
 WHERE t1.producer_match_id IS NOT NULL
   AND t1.producer_half IS NOT NULL

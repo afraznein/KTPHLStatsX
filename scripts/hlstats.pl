@@ -7183,10 +7183,6 @@ sub doEvent_KTPDamage
 	");
 
 	return "Damage SQL failed" if (!defined($rv));
-	# Migration 055's key makes a retried resend of the same hit a no-op, which
-	# MySQL reports as zero affected rows.
-	return "Damage duplicate ignored: attacker=$attacker_id victim=$victim_id sequence=".int($producer_sequence // 0)
-		if ($rv == 0);
 	return "Damage logged: attacker=$attacker_id victim=$victim_id weapon=$weapon damage=$damage capped=$damage_capped";
 }
 

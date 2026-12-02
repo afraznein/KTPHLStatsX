@@ -221,10 +221,6 @@ my $st = doEvent_KTPDamage(1, 2, 'garand', 50, 50, 1, 10.5, 1800000000, 'KTP-1',
 like($st, qr/^Damage logged/, 'a new hit is logged');
 like($sql[0], qr/ON DUPLICATE KEY UPDATE id=id\s*$/, 'through an INSERT that no-ops on the key');
 unlike($sql[0], qr/INSERT IGNORE/, 'not one that silences every other error');
-$exec_return = '0E0';
-$st = doEvent_KTPDamage(1, 2, 'garand', 50, 50, 1, 10.5, 1800000000, 'KTP-1', 1, 77);
-like($st, qr/^Damage duplicate ignored: .*sequence=77/, 'a retried hit is reported as a duplicate');
-unlike($st, qr/dropped|failed/i, 'which the capture accounting does not count as a rejection');
 $exec_return = undef;
 $st = doEvent_KTPDamage(1, 2, 'garand', 50, 50, 1, 10.5, 1800000000, 'KTP-1', 1, 78);
 is($st, 'Damage SQL failed', 'control: a real failure still reads as one');
@@ -235,6 +231,10 @@ like($mig, qr/\A-- ENGINE: mysql /, 'migration 055 declares its engine on line 1
 like($mig, qr/ADD UNIQUE INDEX uniq_damage_producer_sequence \(server_id, producer_match_id, producer_half, \(NULLIF\(producer_sequence, 0\)\)\)/,
     'the key excludes sequence 0, which untracked and legacy hits share');
 like($mig, qr/t1\.producer_sequence <> 0/, 'and the dedup never deletes a sequence-0 row');
+for my $col (qw(attacker_id victim_id weapon damage game_time)) {
+    like($mig, qr/AND t1\.\Q$col\E = t2\.\Q$col\E/,
+        "the dedup deletes only a row whose $col matches too, so a reused sequence keeps both hits");
+}
 my $mig56 = slurp("$DIR/../sql/migrate_056_match_end_status.sql");
 like($mig56, qr/\A-- ENGINE: mysql /, 'migration 056 declares its engine on line 1');
 like($mig56, qr/ADD COLUMN end_status VARCHAR\(32\) DEFAULT NULL/, 'end_status is nullable');
