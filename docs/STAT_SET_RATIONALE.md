@@ -11,6 +11,10 @@ decision**; nothing is given an invented rationale. Where a stat is absent, the
 entry says whether that absence is *honest* (readable as unknown) or *disguised*
 (readable as a measured false).
 
+**This is a point-in-time document.** Its rollout status, deadlines and "not yet
+applied" notes describe the state at the commits pinned in § Citations, not
+today's. For what the fleet and database run now, read them, not this file.
+
 **Counts are deliberately not written into the prose here.** Every measured
 figure in the draft this document replaces had drifted within hours of being
 written. Each claim below states a property instead, and § How to re-measure
