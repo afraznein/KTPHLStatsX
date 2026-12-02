@@ -39,8 +39,7 @@ Modified HLStatsX:CE Perl daemon with KTP Match Handler integration. Separates w
 ## Branches
 
 🔑 **`main` is the branch. Open PRs against it and leave the base alone.** It is the
-repo default, `origin/HEAD` resolves to it, and every one of the twelve most recently
-merged PRs was based on it.
+repo default, `origin/HEAD` resolves to it, and merged PRs are based on it.
 
 ⛔ **`preprod` is RETIRED** (branch deleted 2026-10-05; tip preserved as the tag
 `archive/preprod-20261005` at `5851f65`). Older instructions to branch from or open PRs
@@ -63,8 +62,9 @@ Deployed to `/opt/hlstatsx/` on the data server (<DATA_SERVER_IP>).
 
 There is no compile step and no artifact — whatever Perl you copy is the build,
 so the branch you have checked out *is* the deploy. Compare builds by normalised
-diff, never by byte size: this tree checks out CRLF while the deployed copy is
-LF, so a change that only adds lines can leave the file measurably smaller.
+diff or by md5 of the git blob, never by byte size: a working tree's line endings
+follow that checkout's git config, while git stores the blob LF like the deployed
+copy, so a change that only adds lines can leave a CRLF checkout measurably smaller.
 
 ### Verifying which build is live
 
@@ -304,7 +304,7 @@ For data server management, use Python/Paramiko:
 | Data Server | <DATA_SERVER_IP> | root | (SSH key auth) |
 
 See `N:\Nein_\KTP Git Projects\CLAUDE.md` for paramiko SSH documentation.
-See `N:\Nein_\KTP Git Projects\KTPAmxxCurl\scripts\check_hlstatsx.py` for working example.
+See `N:\Nein_\KTP Git Projects\KTPAmxxCurl\scripts\check_hlstatsx.py` for a working example (local-only: `scripts/` is gitignored in that repo, so it is not in a clone).
 
 ## Related
 - KTPMatchHandler generates `KTP_MATCH_START` / `KTP_MATCH_END` events

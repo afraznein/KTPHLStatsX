@@ -76,10 +76,21 @@ KTPMatchHandler → dodx_set_match_id() → DODX logs KTP_MATCH_START
 | 612 | `KTP_CAPTURE_MANIFEST` | `doEvent_KTPCaptureManifest` | Validate and persist the paired producer contract |
 | 613 | `KTP_CAPTURE_HEALTH` | `doEvent_KTPCaptureHealth` | Reconcile producer and daemon counts by event type |
 | 614 | `KTP_OBJECTIVE_ATTEMPT` | `doEvent_KTPObjectiveAttempt` | Append factual capture start/complete/stop lifecycle rows |
+| 614 | `team_membership` marker | `doEvent_KTPTeamMembership` | Authoritative team transitions (`ktp_team_membership_events`) |
 | 615 | `KTP_GRENADE_ENTITY` | `doEvent_KTPGrenadeEntity` | Append tracked/removed grenade entity facts |
+| 615 | `shot` marker | `doEvent_KTPShot` | Per-shot context (`ktp_shot_events`), batched |
+| 616 | `KTP_SCORE_EVENT` | `doEvent_KTPScoreEvent` | Engine score attribution (`ktp_score_events`) |
+| 617 | `KTP_PLAYER_STATE` | `doEvent_KTPPlayerState` | Prone and bipod-deploy edges (`ktp_player_state_events`) |
+| 618 | `KTP_DUEL` | `doEvent_KTPDuel` | Per-pair duel matrix (`ktp_duel_stats`) |
+| 619 | `KTP_GRENADE_THROW` | `doEvent_KTPGrenadeThrow` | Grenade throws (`ktp_grenade_throw_events`) |
+| 620 | `move_census` marker | `doEvent_KTPMove` | Crouch-input and footstep census (`ktp_move_census`), measure-only |
+| 621 | `aim_vis` marker | `doEvent_KTPAimVis` | Aim-vs-transmission census (`ktp_aim_vis`), measure-only |
+| 622 | `shot_miss` marker | `doEvent_KTPShotMiss` | Shots that hit nobody (`ktp_shot_miss_events`), batched |
 
-Types 605, 606, 608, and 611 arrive on the AMXX triggered/buffered-marker path;
-607, 610, and 612–615 are bare `KTP_*` verbs. Producer-side buffering can still
+Types 614 and 615 each name two events, one bare verb and one marker; the
+handler is chosen by the line's shape. Types 605, 606, 608, 611, 620–622 and the
+`team_membership` and `shot` markers arrive on the AMXX triggered/buffered-marker
+path; 607, 610 and 612–619 are bare `KTP_*` verbs. Producer-side buffering can still
 delay either shape, so producer clocks rather than daemon receipt time are the
 authoritative join. Each writes its own table directly instead of going through
 `recordEvent`'s batching. Type 609 is parsed from the engine's ordinary
@@ -188,6 +199,10 @@ through `recordEvent`:
   stick, and Mills grenades. `removed` is not proof of detonation/explosion,
   and this schema makes no grenade-to-damage correlation claim. Coordinates
   are private analytics data and must not be copied to public reports.
+- `ktp_team_membership_events`, `ktp_shot_events`, `ktp_shot_miss_events`,
+  `ktp_score_events`, `ktp_player_state_events`, `ktp_duel_stats`,
+  `ktp_grenade_throw_events`, `ktp_move_census`, `ktp_aim_vis` — one per
+  stream in the event-type table above, created by migrations under `sql/`.
 
 **Retention ownership:** migration 022 and the daemon never purge either new
 ledger. Before production rollout, KTPInfrastructure's match-type retention job
@@ -198,8 +213,8 @@ as the other per-match ledgers.
 **Views:** `ktp_match_leaderboard`, `ktp_recent_matches`
 
 Schema migration:
-- **Fresh install:** apply `sql/ktp_schema.sql`, then migrations 003 through
-  024 in numeric order. The base schema is not a roll-up of later migrations;
+- **Fresh install:** apply `sql/ktp_schema.sql`, then every migration from 003
+  onward in numeric order. The base schema is not a roll-up of later migrations;
   in particular, 016 creates `ktp_life_events`, 017 adds producer clocks and
   `ktp_assist_events`, and 018 adds the break-context claim column and makes
   `is_capout` nullable -- all required by daemon 0.3.10. 020 adds
@@ -268,7 +283,8 @@ cp scripts/HLstats.plib /opt/hlstatsx/scripts/
 # Create/upgrade the base KTP schema, then apply every later migration in order.
 # Fresh installs start at 003 because ktp_schema.sql already contains 002.
 mysql -u hlstatsx -p hlstatsx < sql/ktp_schema.sql
-for migration in sql/migrate_{003..022}_*.sql; do
+for migration in sql/migrate_[0-9]*.sql; do
+  case "$migration" in *migrate_002_*) continue ;; esac
   mysql -u hlstatsx -p hlstatsx < "$migration"
 done
 
@@ -298,11 +314,11 @@ the upstream file, but `DBName` must be overridden: the built-in default is `hls
 while this fork's database is `hlstatsx`.
 
 ```
-DBHost=localhost
-DBUsername=hlstatsx
-DBPassword=<from the operator credential store>
-DBName=hlstatsx
-Port=27500
+DBHost "localhost"
+DBUsername "hlstatsx"
+DBPassword "<from the operator credential store>"
+DBName "hlstatsx"
+Port 27500
 ```
 
 **Game server config** (`dodserver.cfg`):
