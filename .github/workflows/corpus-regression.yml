@@ -69,6 +69,14 @@ jobs:
         run: perl scripts/selftest-replayed-half-interval.pl
       - name: A half's boundaries come from the producer's clock, and an old producer still gets NOW()
         run: perl scripts/selftest-boundary-event-epoch.pl
+      - name: Expansion wave 1 fields store NULL for absent values, and every new column is written
+        run: perl scripts/selftest-wave1-additive-fields.pl
+      - name: Expansion wave 2 streams are written and gated under their health-type names
+        run: perl scripts/selftest-wave2-streams.pl
+      - name: A match context ends and is rebuilt only on evidence, and every end is recorded
+        run: perl scripts/selftest-match-context-lifetime.pl
+      - name: A database failure costs what it touches, says so, and writes nothing twice
+        run: perl scripts/selftest-write-path-recovery.pl
 
   migration-022-mysql:
     name: Migration 022 on production-parity MySQL
@@ -115,6 +123,12 @@ jobs:
             ktp-lane-b:ci \
             python3 /daemon/scripts/selftest-migration43.py \
               --infrastructure-root /infra
+      # Starts its own throwaway MySQL container on the runner, so it needs only
+      # Docker, which this job already uses.
+      - name: Flag-capture backfill and migration 040 against MySQL 8.0
+        env:
+          KTP_SELFTEST_MYSQL_IMAGE: mysql:8.0
+        run: python3 scripts/selftest-flag-capture-backfill.py
 
   # Deliberately NOT a dependency of corpus-regression. Making the lane `needs:`
   # this would leave the required `corpus-regression / Lane B` context skipped

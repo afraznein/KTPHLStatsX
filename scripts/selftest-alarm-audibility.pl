@@ -139,6 +139,8 @@ my $desc = 'Stream x attempted 0 events while the half produced 9999 markers';
         'Unresolved action',
         'hlstats_Actions has NO rows',
         'KTP_BOUNDARY_CLOCK',
+        'KTP_CONTEXT_EXPIRED',
+        'KTP_MATCH_UNAGGREGATED',
     );
     for my $needle (@expected) {
         like($source, qr/printAlarm\(.{0,200}?\Q$needle\E/s,
@@ -154,8 +156,9 @@ my $desc = 'Stream x attempted 0 events while the half produced 9999 markers';
     my $alarm_calls = () = $source =~ /printAlarm\(/g;
     # A boundary clock fallback fires at most twice a half, and costs that
     # half's go-live capture rows when the backlog that caused it persists.
-    is($alarm_calls, 4,
-        'the alarm set is exactly the four bounded, data-loss conditions');
+    # An expired context and an unaggregated match each fire once per match.
+    is($alarm_calls, 6,
+        'the alarm set is exactly the six bounded, data-loss conditions');
 }
 
 done_testing();

@@ -405,16 +405,59 @@ sub flushEventTable
 	}
 	
 	my $query = $g_eventtable_data{$table}{query};
-	foreach (@{$g_eventtable_data{$table}{queue}})
+	my @rows = @{$g_eventtable_data{$table}{queue}};
+	foreach (@rows)
 	{
 		$query .= $_.",";
 	}
 	$query =~ s/,$//;
-	execNonQuery($query);
+	my $rv = execNonQuery($query);
 	$g_eventtable_data{$table}{lastflush} = $ev_daemontime;
 	$g_eventtable_data{$table}{queue} = [];
+	# KTP: say how many rows a failed batch cost, after trying each on its own.
+	ktpReportBatchRetry("hlstats_Events_$table", $g_eventtable_data{$table}{query}, \@rows, "") if (!defined($rv));
 }
 
+
+# BEGIN KTP BATCH ROW RETRY
+# A multi-row INSERT fails whole, so one row MySQL rejects used to cost every
+# row queued with it. Once the batch has failed twice, each row gets one attempt
+# of its own. A database that refuses the first few rows outright is down, not
+# picky, so the rest are counted lost instead of each waiting on it.
+sub ktpRetryBatchRows
+{
+	my ($head, $rows, $tail) = @_;
+	my ($stored, $lost, $first_err) = (0, 0, "");
+	return ($stored, $lost, $first_err) if (!$rows || !@$rows);
+	&doConnect() unless ($db_conn && $db_conn->ping());
+	my $index = 0;
+	foreach my $row (@$rows) {
+		if ($stored == 0 && $lost >= 3) {
+			$lost += scalar(@$rows) - $index;
+			last;
+		}
+		$index++;
+		my $rv = $db_conn->do($head . $row . (defined($tail) ? $tail : ""));
+		if (defined($rv)) {
+			$stored++;
+		} else {
+			$lost++;
+			$first_err = ($DBI::errstr || "unknown error") if ($first_err eq "");
+		}
+	}
+	return ($stored, $lost, $first_err);
+}
+
+sub ktpReportBatchRetry
+{
+	my ($table, $head, $rows, $tail) = @_;
+	my $queued = $rows ? scalar(@$rows) : 0;
+	my ($stored, $lost, $first_err) = ktpRetryBatchRows($head, $rows, $tail);
+	&printEvent("SQL_ERROR", "$table batch INSERT failed -- per-row retry stored $stored of "
+		."$queued; $lost row(s) lost".($lost ? " (first error: ".substr($first_err, 0, 160).")" : ""), 1);
+	return $lost;
+}
+# END KTP BATCH ROW RETRY
 
 #
 # array calcSkill (int skill_mode, int killerSkill, int killerKills, int victimSkill, int victimKills, string weapon)
@@ -1564,7 +1607,9 @@ sub flushAll
 		{
 			flushEventTable($table);
 		}
-		%g_ktpScoreAccum = ();  # KTP: Clear score accumulator on shutdown
+		# KTP: persist scores before the accumulator goes with the process.
+		ktpPersistMatchScores($_) foreach (keys %g_ktpScoreAccum);
+		%g_ktpScoreAccum = ();
 	}
 
 	while( my($se, $server) = each(%g_servers))
@@ -1734,6 +1779,11 @@ our $KTP_REJECT_REASON_MAX_LEN = 120;      # one normalised reason, before the c
 our $KTP_REPLAY_REOPEN_MAX_AGE = 21600;    # seconds; an interval older than one session is a reused id, not a replay
 our $KTP_BOUNDARY_EPOCH_MAX_LAG = 120;     # seconds a producer boundary may trail this clock; older is a replay, not a backlog
 our $KTP_BOUNDARY_EPOCH_MAX_LEAD = 2;      # seconds it may lead it; whole-second truncation alone gives one
+our $KTP_CONTEXT_MAX_IDLE = 1800;          # seconds with no line naming a server's match before its context is dropped
+our $KTP_LATE_HEADSHOT_WINDOW = 30;        # seconds after a boundary that a late frag_context can still refresh headshots
+our $KTP_UNAGGREGATED_CHECK_INTERVAL = 300; # seconds between scans for matches that never aggregated
+our $KTP_UNAGGREGATED_LOOKBACK = 86400;    # seconds back that scan reaches
+our $KTP_UNAGGREGATED_SETTLE = 3600;      # seconds a match must be quiet before a missing total counts
 $g_dns_resolveip = 1;
 $g_dns_timeout = 5;
 $g_skill_maxchange = 100;
@@ -2227,6 +2277,14 @@ if ($g_global_chat == 1) {
 # KTP: Match context tracking for KTP Match Handler integration
 # Stores match_id per server address for tagging events
 %g_ktpMatchContext = ();
+# Receipt time of each server's last KTP_MATCH_END/KTP_HALF_END, and whether a
+# server's context has had its one rebuild attempt since this process started.
+%g_ktpLastBoundaryAt = ();
+%g_ktpContextRebuildDone = ();
+# Matches already reported as never aggregated, so each is reported once.
+%g_ktpUnaggregatedReported = ();
+$g_ktp_unaggregated_count = 0;
+$g_ktp_lastunaggregated = 0;
 
 # KTP: Successful producer-time interval proofs are reusable. Damage is
 # high-volume, so keep one bounded proof per exact server/match/half. Closed
@@ -2712,6 +2770,8 @@ while ($loop = &getLine()) {
 		}
 		
 		$g_servers{$s_addr}->set("last_event", $ev_unixtime);
+
+		ktpTouchMatchContext($s_output, time());
 
 		# Now we parse the events.
 		
@@ -3276,8 +3336,11 @@ while ($loop = &getLine()) {
 											ORDER BY id ASC
 											LIMIT ".int($fc_seen_offset).", 1
 										");
-										my ($fc_seen_id) = $fc_skip->fetchrow_array();
-										$fc_skip->finish();
+										my $fc_seen_id;
+										if ($fc_skip) {
+											($fc_seen_id) = $fc_skip->fetchrow_array();
+											$fc_skip->finish();
+										}
 										$fc_time_where = defined($fc_seen_id)
 											? "AND id = ".int($fc_seen_id)
 											: "AND 1 = 0";
@@ -3352,7 +3415,8 @@ while ($loop = &getLine()) {
 							$fc_seen->{claimed} = 1
 								if (defined($fc_rv) && $fc_rv > 0 && ref($fc_seen));
 							if (defined($fc_rv) && $fc_rv > 0 &&
-								!defined($g_ktpMatchContext{$s_addr})) {
+								!defined($g_ktpMatchContext{$s_addr}) &&
+								ktpBoundaryIsRecent($s_addr, time())) {
 								ktpRefreshLateHeadshots(
 									$g_servers{$s_addr}->{'id'}, $ktp_actor_player_id);
 							}
@@ -4471,42 +4535,13 @@ while ($loop = &getLine()) {
 			my $ev_adminmod = $2;
 			$ev_obj_a  = $3;
 
-			# KTP: Check for KTP_MATCH events from KTPMatchHandler plugin
-			if ($ev_obj_a =~ /^KTP_MATCH_START\s+(.*)$/) {
-				# KTP: Match start event
-				# Prototype: KTP_MATCH_START (matchid "xxx") (map "xxx") (half "xxx") (type "0") [(event_epoch "N")]
-				$ev_properties = $1;
+			# KTP: match boundaries from KTPMatchHandler arrive in both shapes; one
+			# dispatcher serves both so the two cannot drift apart.
+			if ($ev_obj_a =~ /^(KTP_MATCH_START|KTP_MATCH_END|KTP_HALF_END)\s+(.*)$/) {
+				my $ktp_boundary = $1;
+				$ev_properties = $2;
 				%ev_properties = &getProperties($ev_properties);
-				$ev_type = 600;  # KTP event type
-				$ev_status = &doEvent_KTPMatchStart(
-					$ev_properties{"matchid"},
-					$ev_properties{"map"},
-					$ev_properties{"half"},
-					$ev_properties{"type"},
-					$ev_properties{"event_epoch"}
-				);
-			} elsif ($ev_obj_a =~ /^KTP_MATCH_END\s+(.*)$/) {
-				# KTP: Match end event
-				# Prototype: KTP_MATCH_END (matchid "xxx") (map "xxx")
-				$ev_properties = $1;
-				%ev_properties = &getProperties($ev_properties);
-				$ev_type = 601;  # KTP event type
-				$ev_status = &doEvent_KTPMatchEnd(
-					$ev_properties{"matchid"},
-					$ev_properties{"map"}
-				);
-			} elsif ($ev_obj_a =~ /^KTP_HALF_END\s+(.*)$/) {
-				# KTP: Half end event
-				# Prototype: KTP_HALF_END (matchid "xxx") (map "xxx") (half "1st") [(event_epoch "N")]
-				$ev_properties = $1;
-				%ev_properties = &getProperties($ev_properties);
-				$ev_type = 602;  # KTP event type
-				$ev_status = &doEvent_KTPHalfEnd(
-					$ev_properties{"matchid"},
-					$ev_properties{"map"},
-					$ev_properties{"half"},
-					$ev_properties{"event_epoch"}
-				);
+				($ev_type, $ev_status) = ktpDispatchMatchBoundary($ktp_boundary, \%ev_properties);
 			} else {
 				# Default: Treat as admin message
 				$ev_type = 500;
@@ -4558,47 +4593,11 @@ while ($loop = &getLine()) {
 					$ev_obj_a
 				);
 			}
-		} elsif ($s_output =~ /^KTP_MATCH_START\s+(.*)$/) {
-			# KTP: Match start event from KTPMatchHandler
-			# Prototype: KTP_MATCH_START (matchid "xxx") (map "xxx") (half "xxx") (type "0") [(event_epoch "N")]
-			$ev_properties = $1;
+		} elsif ($s_output =~ /^(KTP_MATCH_START|KTP_MATCH_END|KTP_HALF_END)\s+(.*)$/) {
+			my $ktp_boundary = $1;
+			$ev_properties = $2;
 			%ev_properties = &getProperties($ev_properties);
-			$ev_type = 600;  # KTP event type
-			# KTP DEBUG: Log parsed properties
-			&printEvent("KTP_DEBUG", "KTP_MATCH_START parsed: matchid='$ev_properties{\"matchid\"}' map='$ev_properties{\"map\"}' half='$ev_properties{\"half\"}' type='$ev_properties{\"type\"}'", 1);
-			$ev_status = &doEvent_KTPMatchStart(
-				$ev_properties{"matchid"},
-				$ev_properties{"map"},
-				$ev_properties{"half"},
-				$ev_properties{"type"},
-				$ev_properties{"event_epoch"}
-			);
-		} elsif ($s_output =~ /^KTP_MATCH_END\s+(.*)$/) {
-			# KTP: Match end event from KTPMatchHandler
-			# Prototype: KTP_MATCH_END (matchid "xxx") (map "xxx")
-			$ev_properties = $1;
-			%ev_properties = &getProperties($ev_properties);
-			$ev_type = 601;  # KTP event type
-			# KTP DEBUG: Log parsed properties
-			&printEvent("KTP_DEBUG", "KTP_MATCH_END parsed: matchid='$ev_properties{\"matchid\"}' map='$ev_properties{\"map\"}'", 1);
-			$ev_status = &doEvent_KTPMatchEnd(
-				$ev_properties{"matchid"},
-				$ev_properties{"map"}
-			);
-		} elsif ($s_output =~ /^KTP_HALF_END\s+(.*)$/) {
-			# KTP: Half end event from KTPMatchHandler (v0.10.69+)
-			# Fires at actual gameplay end (scoreboard), BEFORE map change/warmup
-			# Prototype: KTP_HALF_END (matchid "xxx") (map "xxx") (half "1st") [(event_epoch "N")]
-			$ev_properties = $1;
-			%ev_properties = &getProperties($ev_properties);
-			$ev_type = 602;  # KTP event type
-			&printEvent("KTP_DEBUG", "KTP_HALF_END parsed: matchid='$ev_properties{\"matchid\"}' map='$ev_properties{\"map\"}' half='$ev_properties{\"half\"}'", 1);
-			$ev_status = &doEvent_KTPHalfEnd(
-				$ev_properties{"matchid"},
-				$ev_properties{"map"},
-				$ev_properties{"half"},
-				$ev_properties{"event_epoch"}
-			);
+			($ev_type, $ev_status) = ktpDispatchMatchBoundary($ktp_boundary, \%ev_properties);
 		} elsif ($s_output =~ /^KTP_ROUND_FREEZE\s+(.*)$/) {
 			# KTP: Round freeze event - pause match_id tagging
 			$ev_properties = $1;
@@ -5134,6 +5133,13 @@ EOT
 		{
 			flushAccumulators();
 			$g_accum_lastflush = $ev_daemontime;
+			ktpExpireIdleMatchContexts(time());
+		}
+
+		if ($g_ktp_lastunaggregated + $KTP_UNAGGREGATED_CHECK_INTERVAL < $ev_daemontime)
+		{
+			$g_ktp_lastunaggregated = $ev_daemontime;
+			ktpReportUnaggregatedMatches();
 		}
 
 		# Write-path health, every 5 minutes and only when there is something to
@@ -5143,11 +5149,13 @@ EOT
 		{
 			$g_ktp_lasthealth = $ev_daemontime;
 			my $unresolved = scalar(keys %g_ktpUnresolvedActions);
-			if ($g_sql_error_count || $g_sql_retry_count || $unresolved)
+			if ($g_sql_error_count || $g_sql_retry_count || $unresolved ||
+				$g_ktp_unaggregated_count)
 			{
 				&printEvent("KTP_HEALTH",
 					"sql_failed=$g_sql_error_count sql_retried=$g_sql_retry_count " .
-					"unresolved_actions=$unresolved", 1);
+					"unresolved_actions=$unresolved " .
+					"unaggregated_matches=$g_ktp_unaggregated_count", 1);
 			}
 		}
 
@@ -5236,6 +5244,10 @@ sub ktpAssertActionsSeeded
 	my $result = &doQuery("
 		SELECT COUNT(*) FROM hlstats_Actions WHERE game = '" . &quoteSQL($game) . "'
 	");
+	if (!$result) {
+		&printEvent("SQL_ERROR", "Could not check hlstats_Actions for game '$game'", 1);
+		return;
+	}
 	my ($count) = $result->fetchrow_array;
 	$result->finish;
 
@@ -5602,6 +5614,7 @@ sub ktpResolveProducerEventContext
 		  AND (end_time IS NULL OR end_time >= FROM_UNIXTIME(".int($event_epoch)."))
 		ORDER BY half
 	");
+	return (undef, undef, "event-time interval lookup failed", undef) if (!$result);
 
 	my @intervals = ();
 	while (my $row = $result->fetchrow_hashref()) {
@@ -6487,6 +6500,7 @@ sub ktpObjectiveExistingDisposition
 		       OR producer_sequence = ".int($incoming->{producer_sequence}).")
 		ORDER BY lifecycle_slot
 	");
+	return "lookup_failed" if (!$existing);
 	while (my $row = $existing->fetchrow_hashref()) {
 		if (ktpTelemetryValueEqual("producer_sequence",
 				$row->{producer_sequence}, $incoming->{producer_sequence}) ||
@@ -6528,6 +6542,7 @@ sub ktpGrenadeExistingDisposition
 		       OR producer_sequence = ".int($incoming->{producer_sequence}).")
 		ORDER BY lifecycle_slot
 	");
+	return "lookup_failed" if (!$existing);
 	while (my $row = $existing->fetchrow_hashref()) {
 		if (ktpTelemetryValueEqual("producer_sequence",
 				$row->{producer_sequence}, $incoming->{producer_sequence}) ||
@@ -6586,6 +6601,8 @@ sub doEvent_KTPObjectiveAttempt
 		producer_sequence => int($p->{sequence}),
 	);
 	my $disposition = ktpObjectiveExistingDisposition($server_id, \%incoming);
+	return "Objective attempt dropped: existing-row lookup failed"
+		if ($disposition eq "lookup_failed");
 	return "Objective attempt duplicate ignored: match=$p->{matchid} half=$half attempt=$p->{attempt_id} kind=$p->{kind}"
 		if ($disposition eq "duplicate");
 	return "Objective attempt conflict rejected: immutable sequence or lifecycle slot differs"
@@ -6619,6 +6636,8 @@ sub doEvent_KTPObjectiveAttempt
 		# the complete immutable row before deciding whether the DB error was an
 		# exact replay or a real conflict/failure.
 		$disposition = ktpObjectiveExistingDisposition($server_id, \%incoming);
+		return "Objective attempt SQL insert failed and the re-read failed too"
+			if ($disposition eq "lookup_failed");
 		return "Objective attempt duplicate ignored after concurrent insert: match=$p->{matchid} half=$half attempt=$p->{attempt_id} kind=$p->{kind}"
 			if ($disposition eq "duplicate");
 		return "Objective attempt conflict rejected after concurrent insert"
@@ -6670,6 +6689,8 @@ sub doEvent_KTPGrenadeEntity
 		producer_sequence => int($p->{sequence}),
 	);
 	my $disposition = ktpGrenadeExistingDisposition($server_id, \%incoming);
+	return "Grenade entity dropped: existing-row lookup failed"
+		if ($disposition eq "lookup_failed");
 	return "Grenade entity duplicate ignored: match=$p->{matchid} half=$half entity=$p->{entindex}/$p->{serial} kind=$p->{kind}"
 		if ($disposition eq "duplicate");
 	return "Grenade entity conflict rejected: immutable sequence or lifecycle slot differs"
@@ -6694,6 +6715,8 @@ sub doEvent_KTPGrenadeEntity
 	");
 	if (!defined($rv)) {
 		$disposition = ktpGrenadeExistingDisposition($server_id, \%incoming);
+		return "Grenade entity SQL insert failed and the re-read failed too"
+			if ($disposition eq "lookup_failed");
 		return "Grenade entity duplicate ignored after concurrent insert: match=$p->{matchid} half=$half entity=$p->{entindex}/$p->{serial} kind=$p->{kind}"
 			if ($disposition eq "duplicate");
 		return "Grenade entity conflict rejected after concurrent insert"
@@ -7156,6 +7179,7 @@ sub doEvent_KTPDamage
 			 ".ktpIntOrNull($damage_applied).", $producer_match_sql, $producer_half_sql,
 			 ".int($producer_sequence // 0).",
 			 ".($game_time + 0).", $event_epoch_sql, $event_time_sql)
+		ON DUPLICATE KEY UPDATE id=id
 	");
 
 	return "Damage SQL failed" if (!defined($rv));
@@ -7427,7 +7451,6 @@ sub doEvent_KTPShot
 sub flushShotEvents
 {
 	return if (scalar(@g_ktpShotQueue) == 0);
-	my $queued = scalar(@g_ktpShotQueue);
 	# ON DUPLICATE KEY UPDATE id=id, paired with migrate_028's UNIQUE
 	# (server_id, match_id, half, producer_sequence): execNonQuery retries
 	# this whole batch once on any transient failure, and if the first
@@ -7439,7 +7462,7 @@ sub flushShotEvents
 	# (truncation, out-of-range, bad datetime) to a warning, not just a
 	# duplicate key; this converts only the one error this fix targets and
 	# leaves everything else loud.
-	my $rv = &execNonQuery("
+	my $head = "
 		INSERT INTO ktp_shot_events
 			(server_id, match_id, half, player_id, weapon_id, pos_x, pos_y,
 			 pos_z, yaw, pitch, prone, map_name, game_time,
@@ -7452,9 +7475,12 @@ sub flushShotEvents
 			 shooter_speed, shooter_stamina,
 			 hitgroup, rw_flags, rw_depth, rw_want, tgt_shift)
 		VALUES
-			" . join(",\n\t\t\t", @g_ktpShotQueue) . "
+			";
+	my $tail = "
 		ON DUPLICATE KEY UPDATE id=id
-	");
+	";
+	my @rows = @g_ktpShotQueue;
+	my $rv = &execNonQuery($head . join(",\n\t\t\t", @g_ktpShotQueue) . $tail);
 	@g_ktpShotQueue = ();
 	# execNonQuery already reports the failure and the statement; what it
 	# cannot show is the blast radius, because it logs only the first 200
@@ -7462,9 +7488,7 @@ sub flushShotEvents
 	# set is deliberately bounded to three conditions
 	# (selftest-alarm-audibility.pl), and this is the per-drop-report class
 	# that comment assigns to printEvent.
-	&printEvent("SQL_ERROR",
-		"ktp_shot_events batch INSERT failed -- $queued row(s) lost", 1)
-		if (!defined($rv));
+	ktpReportBatchRetry("ktp_shot_events", $head, \@rows, $tail) if (!defined($rv));
 	return $rv;
 }
 # END KTP SHOT CONTEXT STREAM
@@ -7605,12 +7629,11 @@ sub doEvent_KTPShotMiss
 sub flushShotMissEvents
 {
 	return if (scalar(@g_ktpShotMissQueue) == 0);
-	my $queued = scalar(@g_ktpShotMissQueue);
 	# ON DUPLICATE KEY UPDATE id=id, not INSERT IGNORE, for the reason
 	# flushShotEvents states: IGNORE downgrades every error -- truncation,
 	# out-of-range, bad datetime -- to a warning, while this converts only the
 	# duplicate key a retried batch produces and leaves everything else loud.
-	my $rv = &execNonQuery("
+	my $head = "
 		INSERT INTO ktp_shot_miss_events
 			(server_id, match_id, half, player_id, weapon_id,
 			 shot_sequence, cmd_traces_any, trace_frac, trace_flags,
@@ -7620,15 +7643,16 @@ sub flushShotMissEvents
 			 ray_end_x, ray_end_y, ray_end_z,
 			 game_time, event_epoch, producer_sequence, event_time)
 		VALUES
-			" . join(",\n\t\t\t", @g_ktpShotMissQueue) . "
+			";
+	my $tail = "
 		ON DUPLICATE KEY UPDATE id=id
-	");
+	";
+	my @rows = @g_ktpShotMissQueue;
+	my $rv = &execNonQuery($head . join(",\n\t\t\t", @g_ktpShotMissQueue) . $tail);
 	@g_ktpShotMissQueue = ();
 	# printEvent, not printAlarm: the alarm set is bounded to three conditions
 	# (selftest-alarm-audibility.pl), and this is the per-drop-report class.
-	&printEvent("SQL_ERROR",
-		"ktp_shot_miss_events batch INSERT failed -- $queued row(s) lost", 1)
-		if (!defined($rv));
+	ktpReportBatchRetry("ktp_shot_miss_events", $head, \@rows, $tail) if (!defined($rv));
 	return $rv;
 }
 # END KTP SHOT MISS STREAM
@@ -8019,15 +8043,17 @@ sub doEvent_KTPAimVis
 sub flushPositionEvents
 {
 	return if (scalar(@g_ktpPositionQueue) == 0);
-	my $queued = scalar(@g_ktpPositionQueue);
-	my $rv = &execNonQuery("
+	my $head = "
 		INSERT INTO ktp_position_samples
 			(server_id, match_id, half, player_id, team, pos_x, pos_y, pos_z,
 			 is_alive, is_spectator, map_revision_sha256, game_time,
 			 producer_sequence, event_epoch, event_time)
 		VALUES
-			" . join(",\n\t\t\t", @g_ktpPositionQueue) . "
-	");
+			";
+	my $tail = "
+	";
+	my @rows = @g_ktpPositionQueue;
+	my $rv = &execNonQuery($head . join(",\n\t\t\t", @g_ktpPositionQueue) . $tail);
 	@g_ktpPositionQueue = ();
 	# Tradeoff this batching accepts, stated plainly: on the per-row path a
 	# failed INSERT returned "...SQL failed", which the call site matched on
@@ -8040,9 +8066,7 @@ sub flushPositionEvents
 	# removing a constant silent one (the UDP intake loss this change exists
 	# to fix). Restoring the attribution would mean carrying each queued
 	# row's capture-context key and replaying rejections on failure.
-	&printEvent("SQL_ERROR",
-		"ktp_position_samples batch INSERT failed -- $queued row(s) lost", 1)
-		if (!defined($rv));
+	ktpReportBatchRetry("ktp_position_samples", $head, \@rows, $tail) if (!defined($rv));
 	return $rv;
 }
 # END KTP POSITION BATCH FLUSH
@@ -8419,6 +8443,7 @@ sub ktpReopenReplayedHalfInterval
 		  AND half = ".int($half_num)."
 		  AND end_time IS NOT NULL
 	");
+	return "interval lookup failed" if (!$result);
 	my $row = $result->fetchrow_hashref();
 	$result->finish();
 
@@ -8467,6 +8492,172 @@ sub ktpReopenReplayedHalfInterval
 	return "reopened";
 }
 
+# BEGIN KTP MATCH CONTEXT LIFETIME
+# A context ends only on KTP_MATCH_END/KTP_HALF_END. When that line is lost, or
+# the game server dies mid-match, the context would tag every later frag on the
+# server into the finished match, so it also ends after a long silence: any line
+# naming the match keeps it alive, and a live half names it every few seconds.
+sub ktpTouchMatchContext
+{
+	my ($line, $now) = @_;
+	my $ctx = $g_ktpMatchContext{$s_addr};
+	if (defined($ctx)) {
+		$ctx->{last_seen_at} = $now
+			if (index($line, '(matchid "'.$ctx->{match_id}.'")') >= 0);
+		return;
+	}
+	return if ($g_stdin || $g_ktpContextRebuildDone{$s_addr});
+	# A boundary line sets or clears the context itself.
+	if ($line =~ /KTP_(?:MATCH_START|MATCH_END|HALF_END)\s/) {
+		$g_ktpContextRebuildDone{$s_addr} = 1;
+		return;
+	}
+	ktpRebuildMatchContext($now);
+}
+
+sub ktpExpireIdleMatchContexts
+{
+	my ($now) = @_;
+	foreach my $addr (keys %g_ktpMatchContext) {
+		my $ctx = $g_ktpMatchContext{$addr};
+		if (!defined($ctx->{last_seen_at})) {
+			$ctx->{last_seen_at} = $now;
+			next;
+		}
+		my $idle = $now - $ctx->{last_seen_at};
+		next if ($idle <= $KTP_CONTEXT_MAX_IDLE);
+		&printAlarm("KTP_CONTEXT_EXPIRED", "server $addr: match ".$ctx->{match_id}
+			." half ".($ctx->{half_num} || 0)." went ${idle}s with no line naming it, so "
+			."its KTP_MATCH_END/KTP_HALF_END never arrived. Context dropped; play on this "
+			."server is untagged until the next KTP_MATCH_START.");
+		delete $g_ktpMatchContext{$addr};
+	}
+}
+
+# After a daemon restart the open half is still in ktp_matches. Trust it only
+# when it is the server's single open row, on the map the server is running,
+# and younger than the idle ceiling, so a match whose end was lost stays dead.
+sub ktpRebuildMatchContext
+{
+	my ($now) = @_;
+	my $server = $g_servers{$s_addr};
+	return if (!defined($server) || !defined($server->{'id'}) ||
+		$server->{'id'} !~ /^\d+$/);
+	# Read the field, not get_map(): that can block on rcon. Retry once it is known.
+	my $map = &ktpValidMapName($server->{map});
+	return if ($map eq "");
+	$g_ktpContextRebuildDone{$s_addr} = 1;
+
+	my $result = &doQuery("
+		SELECT match_id, half, map_name, match_type
+		FROM ktp_matches
+		WHERE server_id = ".int($server->{'id'})."
+		  AND end_time IS NULL
+		  AND start_time >= NOW() - INTERVAL ".int($KTP_CONTEXT_MAX_IDLE)." SECOND
+		LIMIT 2
+	");
+	return if (!$result);
+	my @rows = ();
+	while (my $row = $result->fetchrow_hashref()) {
+		push @rows, $row;
+	}
+	$result->finish();
+	return if (scalar(@rows) == 0);
+
+	my $row = $rows[0];
+	my $why = "";
+	if (scalar(@rows) != 1) {
+		$why = "more than one open interval";
+	} elsif (!defined($row->{match_id}) || $row->{match_id} eq "" ||
+		$row->{match_id} !~ /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/) {
+		$why = "unusable match_id";
+	} elsif (!defined($row->{half}) || $row->{half} !~ /^\d+$/ || $row->{half} < 1) {
+		$why = "unusable half";
+	} elsif (!defined($row->{map_name}) || $row->{map_name} ne $map) {
+		# The DB collation is case-insensitive, so compare the map in Perl.
+		$why = "open interval is on '".(defined($row->{map_name}) ? $row->{map_name} : "")
+			."', server is on '$map'";
+	}
+	if ($why ne "") {
+		&printEvent("KTP", "Declined to rebuild match context: $why", 1);
+		return;
+	}
+
+	$g_ktpMatchContext{$s_addr} = {
+		match_id => $row->{match_id},
+		match_type => $row->{match_type},
+		map => $map,
+		half => int($row->{half}),
+		half_num => int($row->{half}),
+		round_live => 1,
+		players_tracked => {},
+		last_seen_at => $now,
+		rebuilt => 1
+	};
+	&printEvent("KTP", "Match context rebuilt from ktp_matches: ".$row->{match_id}
+		." half ".int($row->{half})." on $map", 1);
+}
+# Aggregation runs only from KTP_MATCH_END, so a lost end leaves a match with
+# no totals and nothing says so. Report each once; never aggregate from here,
+# because a lost end also means nobody knows which halves are complete.
+sub ktpReportUnaggregatedMatches
+{
+	my $result = &doQuery("
+		SELECT m.match_id, COUNT(*) AS halves, SUM(m.end_time IS NULL) AS open_halves,
+		       MAX(m.end_status) AS end_status,
+		       TIMESTAMPDIFF(SECOND, MAX(COALESCE(m.end_time, m.start_time)), NOW()) AS idle
+		FROM ktp_matches m
+		LEFT JOIN ktp_match_stats s ON s.match_id = m.match_id AND s.half = 0
+		WHERE m.start_time >= NOW() - INTERVAL ".int($KTP_UNAGGREGATED_LOOKBACK)." SECOND
+		  AND s.id IS NULL
+		GROUP BY m.match_id
+		HAVING MAX(COALESCE(m.end_time, m.start_time)) < NOW() - INTERVAL ".int($KTP_UNAGGREGATED_SETTLE)." SECOND
+		ORDER BY m.match_id
+	");
+	return -1 if (!$result);
+	my %live = map { ($_->{match_id} // "") => 1 } values %g_ktpMatchContext;
+	my $reported = 0;
+	while (my $row = $result->fetchrow_hashref()) {
+		my $mid = $row->{match_id};
+		next if (!defined($mid) || $live{$mid} || $g_ktpUnaggregatedReported{$mid});
+		$g_ktpUnaggregatedReported{$mid} = 1;
+		$g_ktp_unaggregated_count++;
+		$reported++;
+		&printAlarm("KTP_MATCH_UNAGGREGATED", "match $mid has no totals row in ktp_match_stats: "
+			.int($row->{halves} || 0)." half row(s), ".int($row->{open_halves} || 0)." still open, end_status "
+			.(defined($row->{end_status}) ? $row->{end_status} : "none")
+			.", idle ".int($row->{idle} || 0)."s. Its KTP_MATCH_END never arrived, or the match "
+			."had no enemy frag to aggregate.");
+	}
+	$result->finish();
+	return $reported;
+}
+# END KTP MATCH CONTEXT LIFETIME
+
+# KTP: the three match-boundary lines, from either log shape. Prototypes:
+#   KTP_MATCH_START (matchid "x") (map "x") (half "x") (type "0") [(event_epoch "N")]
+#   KTP_MATCH_END (matchid "x") (map "x") [(status "x") | (reason "x")]
+#   KTP_HALF_END (matchid "x") (map "x") (half "1st") [(event_epoch "N")]
+sub ktpDispatchMatchBoundary
+{
+	my ($kind, $p) = @_;
+	my $v = sub { defined($p->{$_[0]}) ? $p->{$_[0]} : "" };
+
+	if ($kind eq "KTP_MATCH_START") {
+		&printEvent("KTP_DEBUG", "KTP_MATCH_START parsed: matchid='".$v->("matchid")."' map='".$v->("map")."' half='".$v->("half")."' type='".$v->("type")."'", 1);
+		return (600, &doEvent_KTPMatchStart($p->{"matchid"}, $p->{"map"},
+			$p->{"half"}, $p->{"type"}, $p->{"event_epoch"}));
+	}
+	if ($kind eq "KTP_MATCH_END") {
+		&printEvent("KTP_DEBUG", "KTP_MATCH_END parsed: matchid='".$v->("matchid")."' map='".$v->("map")."'", 1);
+		return (601, &doEvent_KTPMatchEnd($p->{"matchid"}, $p->{"map"},
+			defined($p->{"status"}) ? $p->{"status"} : $p->{"reason"}));
+	}
+	&printEvent("KTP_DEBUG", "KTP_HALF_END parsed: matchid='".$v->("matchid")."' map='".$v->("map")."' half='".$v->("half")."'", 1);
+	return (602, &doEvent_KTPHalfEnd($p->{"matchid"}, $p->{"map"},
+		$p->{"half"}, $p->{"event_epoch"}));
+}
+
 sub doEvent_KTPMatchStart
 {
 	my ($matchid, $map, $half, $match_type, $event_epoch) = @_;
@@ -8489,8 +8680,10 @@ sub doEvent_KTPMatchStart
 		map => $map,
 		half => $half || "1",
 		round_live => 1,  # KTP: Default to live; toggled by KTP_ROUND_FREEZE/KTP_ROUND_LIVE
-		players_tracked => {}  # Track which players we've already recorded
+		players_tracked => {},  # Track which players we've already recorded
+		last_seen_at => time()
 	};
+	$g_ktpContextRebuildDone{$s_addr} = 1;
 
 	# KTP: Also restore the server's map tracking variable.
 	# This ensures the map is correct even after a daemon restart where the
@@ -8587,6 +8780,62 @@ sub ktpTrackMatchPlayer
 	return 1;
 }
 
+# The refresh below matches nothing unless a half ended within its window, so
+# an untracked frag outside that window skips two reads of hlstats_Events_Frags.
+sub ktpBoundaryIsRecent
+{
+	my ($addr, $now) = @_;
+	my $at = $g_ktpLastBoundaryAt{$addr};
+	return (defined($at) && $now - $at <= $KTP_LATE_HEADSHOT_WINDOW) ? 1 : 0;
+}
+
+# The stored reason a match ended. A bare KTP_MATCH_END is a match that ran to
+# its end; anything the handler names is kept, and NULL means no end was seen.
+sub ktpMatchEndStatus
+{
+	my ($status) = @_;
+	return "completed" if (!defined($status) || $status eq "");
+	return $status if ($status =~ /^[A-Za-z0-9_.-]{1,32}$/);
+	return "unrecognised";
+}
+
+# Writes per-half scores for one match, or for one half of it, from the
+# in-memory accumulator. Only players already in ktp_match_players get a row,
+# which is the same set KTP_MATCH_END aggregates; the aggregation upsert leaves
+# score alone, so a value written here survives it.
+sub ktpPersistMatchScores
+{
+	my ($matchid, $only_half) = @_;
+	return 0 if (!defined($matchid) || !defined($g_ktpScoreAccum{$matchid}));
+	my %by_half = ();
+	foreach my $pid (keys %{$g_ktpScoreAccum{$matchid}}) {
+		next if ($pid !~ /^\d+$/);
+		foreach my $h (keys %{$g_ktpScoreAccum{$matchid}{$pid}}) {
+			next if ($h !~ /^\d+$/ || $h < 1);
+			next if (defined($only_half) && $h != $only_half);
+			my $sc = int($g_ktpScoreAccum{$matchid}{$pid}{$h} || 0);
+			next if ($sc == 0);
+			$by_half{$h}{$pid} = $sc;
+		}
+	}
+	my $q_matchid = quoteSQL($matchid);
+	my $written = 0;
+	foreach my $h (sort { $a <=> $b } keys %by_half) {
+		my @pids = sort { $a <=> $b } keys %{$by_half{$h}};
+		my $case = join(" ", map { "WHEN $_ THEN ".$by_half{$h}{$_} } @pids);
+		my $rv = &execNonQuery("
+			INSERT INTO ktp_match_stats (match_id, player_id, half, score)
+			SELECT mp.match_id, mp.player_id, ".int($h).", CASE mp.player_id $case END
+			FROM ktp_match_players mp
+			WHERE mp.match_id = '$q_matchid'
+			AND mp.player_id IN (".join(",", @pids).")
+			ON DUPLICATE KEY UPDATE score = VALUES(score)
+		");
+		$written++ if (defined($rv));
+	}
+	return $written;
+}
+
 # A context buffered just before KTP_MATCH_END can arrive after the canonical
 # event tables were aggregated. Refresh only that killer's recently-ended
 # cache rows; ordinary live contexts never enter this path.
@@ -8646,7 +8895,7 @@ sub ktpDamageExpr
 
 sub doEvent_KTPMatchEnd
 {
-	my ($matchid, $map) = @_;
+	my ($matchid, $map, $end_status) = @_;
 
 	return 0 if (!defined($matchid) || $matchid eq "");
 
@@ -8673,8 +8922,16 @@ sub doEvent_KTPMatchEnd
 		while (my $row = $result->fetchrow_hashref()) {
 			push @halves, $row->{half};
 		}
+		$result->finish();
+	} else {
+		# Aggregating with no halves would write an all-zero total that reads as
+		# a played match. Leave it unaggregated, where the periodic scan reports it.
+		&printEvent("SQL_ERROR", "doEvent_KTPMatchEnd: half list for $matchid could not be "
+			."read; aggregation skipped", 1);
+		ktpPersistMatchScores($matchid);
+		@halves = ();
 	}
-	@halves = (0) if (scalar(@halves) == 0);
+	@halves = (0) if ($result && scalar(@halves) == 0);
 
 	&printEvent("KTP_DEBUG", "doEvent_KTPMatchEnd: match=$matchid halves=[@halves]", 1);
 
@@ -8760,7 +9017,7 @@ sub doEvent_KTPMatchEnd
 	}
 
 	# Insert total row (half=0) by summing per-half rows
-	if ($halves[0] != 0) {
+	if (scalar(@halves) && $halves[0] != 0) {
 		&execNonQuery("
 			INSERT INTO ktp_match_stats
 				(match_id, player_id, half, kills, deaths, headshots,
@@ -8793,13 +9050,23 @@ sub doEvent_KTPMatchEnd
 		LIMIT 1
 	");
 
+	# Its own statement, so a database without the column still closes the interval.
+	&execNonQuery("
+		UPDATE ktp_matches
+		SET end_status = '".quoteSQL(ktpMatchEndStatus($end_status))."'
+		WHERE match_id = '$q_matchid'
+		AND server_id = $server_id
+	");
+	$g_ktpLastBoundaryAt{$s_addr} = time();
+
 	# Clear match context for this server
 	if (defined($g_ktpMatchContext{$s_addr})) {
 		&printEvent("KTP_DEBUG", "doEvent_KTPMatchEnd: Clearing match context for $s_addr (was match_id='$g_ktpMatchContext{$s_addr}{match_id}')", 1);
 		delete $g_ktpMatchContext{$s_addr};
 	}
 
-	&printEvent("KTP", "Match ended: $matchid on $map (per-half stats aggregated)", 1);
+	&printEvent("KTP", "Match ended: $matchid on $map (".ktpMatchEndStatus($end_status)
+		.", per-half stats aggregated)", 1);
 
 	return 1;
 }
@@ -8834,6 +9101,11 @@ sub doEvent_KTPHalfEnd
 		AND half = $half_num
 		AND end_time IS NULL
 	");
+
+	# Scores are otherwise held in memory until KTP_MATCH_END, and a restart
+	# before then loses every finished half's.
+	ktpPersistMatchScores($matchid, $half_num);
+	$g_ktpLastBoundaryAt{$s_addr} = time();
 
 	# Clear match context so inter-half kills aren't tagged with match_id
 	if (defined($g_ktpMatchContext{$s_addr})) {

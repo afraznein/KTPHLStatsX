@@ -51,7 +51,7 @@ sub slice {
 
 # The bare KTP_* marker chain from KTP_MATCH_START through KTP_FLAG_STATE. Each
 # branch opens with "} elsif", so the slice runs behind an always-false if.
-my $marker_chain = slice('} elsif ($s_output =~ /^KTP_MATCH_START',
+my $marker_chain = slice('} elsif ($s_output =~ /^(KTP_MATCH_START|KTP_MATCH_END|KTP_HALF_END)',
     '} elsif ($s_output =~ /^KTP_SCORE_EVENT');
 like($marker_chain, qr/KTP_ROUND_FREEZE.*KTP_ROUND_LIVE.*KTP_FLAG_STATE/s,
     "control: the lifted chain carries the freeze, live and flag-state branches");
@@ -96,6 +96,7 @@ sub quoteSQL { my ($v) = @_; $v =~ s/\\/\\\\/g; $v =~ s/'/\\'/g; return $v; }
 sub printEvent { push(@logged, join(' ', map { $_ // '' } @_[0, 1])); return 1; }
 sub ktpObserveCaptureMarker { return; }
 sub flushEventTable { return; }
+sub ktpPersistMatchScores { return 0; }
 
 # A collaborator here, not the subject -- but lifted rather than stubbed, so a
 # map name this test feeds in is judged exactly as the daemon judges it.
@@ -149,7 +150,7 @@ sub doQuery {
     my $code = join('', map { body_of($_) } qw(
         getProperties parseHalfNumber recordEvent
         ktpReopenReplayedHalfInterval ktpBoundaryTimeSql ktpBoundaryEndSql
-        doEvent_KTPMatchStart doEvent_KTPHalfEnd
+        ktpDispatchMatchBoundary doEvent_KTPMatchStart doEvent_KTPHalfEnd
         doEvent_KTPDamage doEvent_KTPFlagState
         ktpIntOrNull ktpNumOrNull
         ktpValidateProducerEventClock ktpResolveProducerEventContext

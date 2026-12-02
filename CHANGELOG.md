@@ -2,6 +2,54 @@
 
 ## [Unreleased]
 
+### Fixed - a database blip no longer kills the daemon, and a lost match end no longer tags later play
+
+Needs migrations 055 and 056 applied first, then a daemon restart with no match live.
+
+- **A failed read retries once and returns undef instead of dying.** `doQuery` used to `die` on any
+  failed SELECT, which lost every in-memory queue and every server's match context. It now has the
+  retry-and-report shape `execNonQuery` already had: one retry, an `SQL_ERROR` line, the
+  `sql_failed`/`sql_retried` health counters, then undef. The KTP readers treat undef as "could not
+  prove": the producer-interval proof, the replayed-half reopen, the objective and grenade dedup
+  reads, the frag-context skip read and the startup actions check all fail closed. A match end whose
+  half list cannot be read is left unaggregated instead of writing an all-zero total. Upstream
+  callers that do not check for undef still stop the process, now after a retry.
+- **A match context ends after 30 minutes with no line naming its match.** Every line carrying
+  `(matchid "<id>")` keeps it alive, and a live half sends several a second. Past the ceiling the
+  housekeeping pass drops it and raises a `KTP_CONTEXT_EXPIRED` alarm, so a lost `KTP_MATCH_END`
+  or a game server that died mid-match no longer tags pub and warmup frags into the finished match.
+- **A daemon restart mid-half rebuilds the match context.** The first line from each server reads
+  its open `ktp_matches` row and restores `match_id`/half, but only when it is the server's single
+  open row, on the current map, and younger than the same 30-minute ceiling.
+- **`ktp_matches.end_status` records why a match ended** (migration 056): `completed` for a bare
+  `KTP_MATCH_END`, otherwise the status or reason the handler named (`cancelled`, `forcereset`,
+  `abandoned`, ...). Every kind is still aggregated the same way.
+- **Matches that never aggregated are reported.** Every 5 minutes the daemon looks back one day for
+  matches with no `ktp_match_stats` totals row and an hour of quiet, raises one
+  `KTP_MATCH_UNAGGREGATED` alarm per match and counts them as `unaggregated_matches=` on the
+  `KTP_HEALTH` line. It never aggregates them itself.
+- **Per-half scores are written at `KTP_HALF_END` and at shutdown**, so a restart no longer zeroes
+  `ktp_match_stats.score` for the halves before it. Only players already in `ktp_match_players` get
+  a row, and the aggregation upsert leaves the score alone.
+- **A retried damage write can no longer double a hit** (migration 055). The ledger INSERT ends
+  `ON DUPLICATE KEY UPDATE id=id` against a unique key on
+  `(server_id, producer_match_id, producer_half, NULLIF(producer_sequence, 0))`, the same guard
+  migration 028 gave shots. Untracked and legacy hits, which carry sequence 0, are outside the key.
+- **A failed batch INSERT costs only its bad rows, and says how many.** After a batch fails twice,
+  each row gets one attempt of its own, and one `SQL_ERROR` line gives stored and lost counts plus
+  the first error. This covers the stock `hlstats_Events_*` batch, which used to drop up to 100 rows
+  with no count, and the shot, shot-miss and position batches. A database that refuses the first
+  three rows outright is treated as down and the rest are counted lost.
+- **The late-headshot refresh runs only within 30 s of a `KTP_MATCH_END`/`KTP_HALF_END` on that
+  server.** It used to run two reads of `hlstats_Events_Frags` on every untracked frag_context.
+- **The three match-boundary lines have one dispatcher.** The plugin-prefixed and bare branches had
+  drifted: only the bare one printed the `KTP_DEBUG ... parsed` lines, and the plugin-prefixed
+  `KTP_HALF_END` never parsed its properties, so it did nothing.
+- **CI runs the selftests that ran nowhere:** `selftest-wave1-additive-fields.pl` and
+  `selftest-wave2-streams.pl` in `capture-contract-selftests`, and `selftest-flag-capture-backfill.py`
+  with `KTP_SELFTEST_MYSQL_IMAGE=mysql:8.0` in the MySQL job. New: `selftest-match-context-lifetime.pl`
+  and `selftest-write-path-recovery.pl`.
+
 ### Fixed - capture gap repair resent only the first sequence of every request
 
 `ktpFlushResendRequests` sent `ktp_capture_resend <stream> 192,193,...` unquoted. The engine tokenizer

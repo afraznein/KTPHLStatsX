@@ -86,6 +86,7 @@ sub printEvent {
     return 1;
 }
 sub printAlarm { push(@alarms, join(' ', @_)); return 1; }
+sub ktpPersistMatchScores { return 0; }
 
 # One-table fake of ktp_matches. It evaluates exactly the boundary expressions
 # the handlers can write, and dies on anything else, so a new expression cannot
@@ -219,16 +220,22 @@ is($p{event_epoch}, '1794365000', 'and the epoch');
 %p = getProperties('(matchid "1794365828-NY1") (map "dod_anzio") (half "1st")');
 ok(!defined($p{event_epoch}), 'an old producer line carries no epoch at all');
 
-# Both dispatch paths hand the epoch on; a path that drops it is a silent no-op.
+# Both log shapes reach one dispatcher, and it hands the epoch on; a path that
+# drops it is a silent no-op.
 my $src = $SOURCE{'hlstats.pl'};
-my @start_calls = ($src =~ /(&doEvent_KTPMatchStart\(.*?\);)/gs);
-my @end_calls   = ($src =~ /(&doEvent_KTPHalfEnd\(.*?\);)/gs);
-is(scalar(@start_calls), 2, 'control: two dispatch sites call doEvent_KTPMatchStart');
-is(scalar(@end_calls), 2, 'control: two dispatch sites call doEvent_KTPHalfEnd');
-is(scalar(grep { /\$ev_properties\{"event_epoch"\}/ } @start_calls), 2,
-    'both pass event_epoch to the match start');
-is(scalar(grep { /\$ev_properties\{"event_epoch"\}/ } @end_calls), 2,
-    'both pass event_epoch to the half end');
+my @dispatch_calls = ($src =~ /(ktpDispatchMatchBoundary\(\$ktp_boundary, \\%ev_properties\);)/gs);
+is(scalar(@dispatch_calls), 2, 'both log shapes dispatch match boundaries through one helper');
+my $dispatcher = body_of('hlstats.pl', 'ktpDispatchMatchBoundary');
+my @start_calls = ($dispatcher =~ /(&doEvent_KTPMatchStart\(.*?\);)/gs);
+my @end_calls   = ($dispatcher =~ /(&doEvent_KTPHalfEnd\(.*?\);)/gs);
+is(scalar(@start_calls), 1, 'control: the dispatcher calls doEvent_KTPMatchStart once');
+is(scalar(@end_calls), 1, 'control: the dispatcher calls doEvent_KTPHalfEnd once');
+is(scalar(grep { /\$p->\{"event_epoch"\}/ } @start_calls), 1,
+    'it passes event_epoch to the match start');
+is(scalar(grep { /\$p->\{"event_epoch"\}/ } @end_calls), 1,
+    'it passes event_epoch to the half end');
+my @direct = ($src =~ /(&doEvent_KTP(?:MatchStart|HalfEnd)\()/g);
+is(scalar(@direct), 2, 'control: nothing else calls the two handlers directly');
 
 # --- 2. the late-processing case: what the card measured, then the fix ------------
 # NY1 h1 on 11-10: the daemon read KTP_MATCH_START 25 s after the producer wrote

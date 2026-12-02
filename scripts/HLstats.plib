@@ -205,10 +205,25 @@ sub doQuery
 		&doConnect();
 	}
 
-	my $result = $db_conn->prepare($query) or die("Unable to prepare query:\n$query\n$DBI::errstr\n$callref");
-	$result->execute or die("Unable to execute query:\n$query\n$DBI::errstr\n$callref");
-	
-	return $result;
+	# KTP: one retry and a report, the same shape as execNonQuery. A read that
+	# died here took every in-memory queue and match context with it, so a
+	# database blip now costs one undef instead of the process.
+	my $result = $db_conn->prepare($query);
+	return $result if ($result && $result->execute);
+	my $first_err = $DBI::errstr;
+	&doConnect() unless $db_conn->ping();
+	$result = $db_conn->prepare($query);
+	if ($result && $result->execute) {
+		$g_sql_retry_count++;
+		&printEvent("SQL_ERROR", "Read succeeded on retry (#$g_sql_retry_count) " .
+			"after: " . ($first_err || "unknown error"), 1);
+		return $result;
+	}
+	$g_sql_error_count++;
+	&printEvent("SQL_ERROR", "Read failed twice (#$g_sql_error_count): " .
+		($DBI::errstr || $first_err || "unknown error") . " | " . substr($query, 0, 200) .
+		(defined($callref) ? " | $callref" : ""), 1);
+	return undef;
 }
 
 sub execNonQuery

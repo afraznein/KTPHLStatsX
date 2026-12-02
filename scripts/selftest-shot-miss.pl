@@ -400,7 +400,10 @@ is($row->{shot_sequence}, 'NULL',
         'and the statement itself does not silence every other error with IGNORE');
     has($code, 'INSERT INTO ktp_shot_miss_events',
         'control: the statement really was found after stripping comments');
-    has($flush, 'row(s) lost', 'a failed batch reports its blast radius');
+    has($flush, 'ktpReportBatchRetry("ktp_shot_miss_events"',
+        'a failed batch goes to the per-row retry, which reports what it cost');
+    has(body_of('ktpReportBatchRetry'), 'row(s) lost',
+        'and that report names its blast radius');
 }
 
 # --- 4. the migration ------------------------------------------------------

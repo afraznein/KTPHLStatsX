@@ -59,22 +59,30 @@ This is HLStatsX:CE with a KTP delta grafted on, not a from-scratch daemon.
 
 ## Known landmines (don't reintroduce these)
 
-**Match context has no staleness bound.** `$g_ktpMatchContext{$s_addr}` is the
-sole source of `match_id`/`half_num` tagging for every event `recordEvent`
-processes. It's set unconditionally in `doEvent_KTPMatchStart` and cleared
-*only* by `doEvent_KTPMatchEnd`/`doEvent_KTPHalfEnd` — both of which fire
-solely off `KTP_MATCH_END`/`KTP_HALF_END` log lines. KTPMatchHandler's OT
-paths (decisive win, MAX_OT_ROUNDS) do **not** emit those log lines — only
-the regulation-end path does. That means an OT-decided match never clears
-its context on the Perl side, and every event afterward (warmup, or even the
-start of the next real match, until its own `KTP_MATCH_START` overwrites the
-hash) gets silently tagged to the already-finished match. If you fix this
-here, the right shape is defense-in-depth: stamp a `set_at` time when the
-context is created and expire it on a generous ceiling from the existing
-housekeeping block, checked alongside `flushAccumulators`. The root cause is
-upstream in KTPMatchHandler's `process_ot_round_end_changelevel()` — flag
-that asymmetry to whoever owns that repo rather than trying to fully paper
-over it from this side alone.
+**Match context lifetime: keep every way in and out of it bounded.**
+`$g_ktpMatchContext{$s_addr}` is the sole source of `match_id`/`half_num`
+tagging for every event `recordEvent` processes. It is set by
+`doEvent_KTPMatchStart` and by `ktpRebuildMatchContext`, and cleared by
+`doEvent_KTPMatchEnd`/`doEvent_KTPHalfEnd` and by
+`ktpExpireIdleMatchContexts`. The expiry is the backstop for a lost end line:
+every line carrying `(matchid "<id>")` refreshes `last_seen_at`
+(`ktpTouchMatchContext`), and the 30 s housekeeping pass drops a context idle
+for `$KTP_CONTEXT_MAX_IDLE` with a `KTP_CONTEXT_EXPIRED` alarm. Two rules:
+- Any new code that creates a context must stamp `last_seen_at`. A context
+  without one is stamped on the next pass rather than expired, so a missing
+  stamp only delays expiry by 30 s, but do not rely on that.
+- The rebuild after a restart trusts an open `ktp_matches` row only when it is
+  the server's single open row, on the current map, and younger than the same
+  ceiling. Loosening any of the three would rebuild a match whose end was lost.
+The OT exits that used to skip `KTP_MATCH_END` are fixed upstream: every
+KTPMatchHandler teardown now goes through `ktp_match_teardown_notify`, which
+logs it unconditionally. What remains is a dropped datagram or a game server
+that dies mid-match.
+
+**The three match-boundary lines have one dispatcher.** Both the
+plugin-prefixed and the bare branch call `ktpDispatchMatchBoundary`. They used
+to carry separate copies that had already drifted (only one printed the debug
+lines). Add a field or a boundary there, not in a branch.
 
 **`flushAccumulators()` in the housekeeping loop is time-gated — keep it that
 way.** It shares the 30-second interval `flushEventTable()` uses two lines
