@@ -62,7 +62,7 @@ KTPMatchHandler → dodx_set_match_id() → DODX logs KTP_MATCH_START
 | Type | Event | Handler | Purpose |
 |------|-------|---------|---------|
 | 600 | `KTP_MATCH_START` | `doEvent_KTPMatchStart` | Set match context, insert `ktp_matches` row |
-| 601 | `KTP_MATCH_END` | `doEvent_KTPMatchEnd` | Set end_time, aggregate stats, clear context |
+| 601 | `KTP_MATCH_END` | `doEvent_KTPMatchEnd` | Set end_time and end_status, aggregate stats, clear context |
 | 602 | `KTP_HALF_END` | `doEvent_KTPHalfEnd` | Set accurate half end_time before warmup starts; clear match context for the inter-half gap |
 | 603 | `KTP_ROUND_FREEZE` | (inline) | Pause `match_id` tagging (`round_live = 0`) |
 | 604 | `KTP_ROUND_LIVE` | (inline) | Resume `match_id` tagging (`round_live = 1`) |
@@ -155,7 +155,12 @@ true epoch — cross-zone comparisons belong there.
 
 **New KTP tables** — the daemon writes each of these directly rather than
 through `recordEvent`:
-- `ktp_matches` — match/half boundaries (match_id, server_id, map, half, type, start/end times)
+- `ktp_matches` — match/half boundaries (match_id, server_id, map, half, type, start/end times,
+  `end_status`). `end_status` (migration 056) is why the match ended: `completed` for a plain end,
+  or the status or reason `KTP_MATCH_END` named (`cancelled`, `forcereset`, `abandoned`,
+  `abandoned_2nd_half`, `test`, ...). It is written on every half row of the match. `NULL` means no
+  end was seen: the match predates the column, or its `KTP_MATCH_END` never arrived. Every kind is
+  aggregated the same way, so filter on it when a cancelled match should not count.
 - `ktp_match_players` — roster per match (steam_id, team, joined_at)
 - `ktp_match_stats` — derived kills/deaths/headshots/teamkills/suicides/damage/score
   cache per player per match per half, plus the `half = 0` total. Damage is

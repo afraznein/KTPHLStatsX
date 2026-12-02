@@ -207,8 +207,24 @@ re-read `hlstats.pl` — Perl compiles the script once at startup, so a code or
 re-bind the socket.
 
 Prefer the HUP whenever it is sufficient. A restart drops in-flight UDP: log
-delivery is fire-and-forget with no queue and no retry, so a restart mid-half
-leaves the rest of that half with a NULL `match_id`.
+delivery is fire-and-forget with no queue and no retry. Lines that arrive while
+the daemon is down are gone. After it comes back, the first line from each
+server rebuilds that server's match context from its single open `ktp_matches`
+row, but only if that row is on the server's current map and started less than
+30 minutes ago (`$KTP_CONTEXT_MAX_IDLE`). A half older than that keeps a NULL
+`match_id` for the rest of its receipt-time rows, as before. The rebuild logs
+`Match context rebuilt from ktp_matches` or `Declined to rebuild match context:
+<why>`.
+
+A match context also ends on its own now. When 30 minutes pass with no line that
+names the match (`(matchid "<id>")`, which a live half sends every few seconds),
+the housekeeping pass drops it and raises a `KTP_CONTEXT_EXPIRED` alarm. That
+means the server's `KTP_MATCH_END` or `KTP_HALF_END` never arrived. Every 5
+minutes the daemon also looks for matches from the last day with no
+`ktp_match_stats` totals row and an hour of quiet, raises one
+`KTP_MATCH_UNAGGREGATED` alarm per match, and counts them as
+`unaggregated_matches=` on the `KTP_HEALTH` line. It reports them only. It never
+aggregates them, because with the end lost nobody knows which halves finished.
 
 ### Reading the data
 
@@ -264,6 +280,7 @@ sudo journalctl -u hlstatsx -f | grep KTP_DEBUG
 
 Debug points:
 - `KTP_DEBUG RAW LINE RECEIVED` - All lines containing KTP_MATCH
+- The `parsed` lines below print for both log shapes, plugin-prefixed and bare. Before 2026-12 only the bare shape printed them.
 - `KTP_DEBUG KTP_MATCH_START parsed` - Parsed match start properties
 - `KTP_DEBUG KTP_MATCH_END parsed` - Parsed match end properties
 - `KTP_DEBUG doEvent_KTPMatchStart CALLED` - Function entry with args
