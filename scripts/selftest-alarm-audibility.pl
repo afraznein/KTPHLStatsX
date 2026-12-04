@@ -141,7 +141,7 @@ my $desc = 'Stream x attempted 0 events while the half produced 9999 markers';
         'KTP_BOUNDARY_CLOCK',
         'KTP_CONTEXT_EXPIRED',
         'KTP_MATCH_UNAGGREGATED',
-        'KTP_DAMAGE_SEQUENCE_RESTART',
+        'KTP_SEQUENCE_RESTART',
         'KTP_SCHEMA_UNCHECKED',
         'KTP_SCHEMA_MISSING',
     );

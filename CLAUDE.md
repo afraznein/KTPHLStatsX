@@ -232,10 +232,12 @@ minutes the daemon also looks for matches from the last day with no
 `unaggregated_matches=` on the `KTP_HEALTH` line. It reports them only. It never
 aggregates them, because with the end lost nobody knows which halves finished.
 
-A game server that restarts inside a half numbers its damage from 1 again, and the
-damage dedup key then discards every new hit at or below the old high-water mark.
-The daemon cannot keep those hits, but it raises `KTP_DAMAGE_SEQUENCE_RESTART`
-naming the match and half, and counts it as `damage_seq_restarts=` on `KTP_HEALTH`.
+A game server that restarts inside a half numbers its damage, shots and shot misses
+from 1 again, and each stream's dedup key then discards every new row at or below
+that stream's old high-water mark. The daemon cannot keep those rows, but it raises
+`KTP_SEQUENCE_RESTART` once per stream, naming the stream, match and half, and
+counts them as `damage_seq_restarts=`, `shot_seq_restarts=` and
+`shot_miss_seq_restarts=` on `KTP_HEALTH`.
 
 ### Reading the data
 

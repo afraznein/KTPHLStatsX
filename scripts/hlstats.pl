@@ -2197,7 +2197,6 @@ $ev_daemontime = $ev_unixtime;
 # Startup
 
 &printEvent("HLSTATSX", "HLstatsX:CE $g_version starting...", 1);
-&ktpCheckWrittenSchema();
 
 # Create the UDP & TCP socket
 
@@ -2310,10 +2309,11 @@ $g_sql_error_count = 0;
 $g_sql_retry_count = 0;
 $g_ktp_lasthealth  = 0;
 
-# KTP: the newest damage line seen per server/match/half, for spotting a
-# producer that restarted inside the half (its hits then collide with stored ones).
-%g_ktpDamageSequenceHigh = ();
-$g_ktp_damage_seq_restart_count = 0;
+# KTP: the newest line seen per sequenced stream and server/match/half, for
+# spotting a producer that restarted inside the half (its rows then collide
+# with stored ones), and how often that happened per stream.
+%g_ktpProducerSequenceHigh = ();
+%g_ktpSequenceRestarts = (damage => 0, shot => 0, shot_miss => 0);
 
 # KTP: In-memory accumulators for batching frag-related UPDATEs
 # Flushed every 30s, on shutdown, and before match stats aggregation
@@ -2322,6 +2322,9 @@ $g_ktp_damage_seq_restart_count = 0;
 %g_maps_accum = ();     # {game:map}  => {kills => N, headshots => N}
 %g_ktpScoreAccum = ();  # {match_id}{player_id}{half_num} => score total
 $g_accum_lastflush = 0; # housekeeping-loop gate; see the flushAccumulators call site
+
+# After the health counters are zeroed, so a failed read here is still counted.
+&ktpCheckWrittenSchema();
 
 &printEvent("HLSTATSX", "HLstatsX:CE is now running ($g_mode mode, debug level $g_debug)", 1);
 
@@ -5155,14 +5158,18 @@ EOT
 		{
 			$g_ktp_lasthealth = $ev_daemontime;
 			my $unresolved = scalar(keys %g_ktpUnresolvedActions);
+			my $restarts = 0;
+			$restarts += $_ for (values %g_ktpSequenceRestarts);
 			if ($g_sql_error_count || $g_sql_retry_count || $unresolved ||
-				$g_ktp_unaggregated_count || $g_ktp_damage_seq_restart_count)
+				$g_ktp_unaggregated_count || $restarts)
 			{
 				&printEvent("KTP_HEALTH",
 					"sql_failed=$g_sql_error_count sql_retried=$g_sql_retry_count " .
 					"unresolved_actions=$unresolved " .
 					"unaggregated_matches=$g_ktp_unaggregated_count " .
-					"damage_seq_restarts=$g_ktp_damage_seq_restart_count", 1);
+					"damage_seq_restarts=".($g_ktpSequenceRestarts{damage} || 0)." " .
+					"shot_seq_restarts=".($g_ktpSequenceRestarts{shot} || 0)." " .
+					"shot_miss_seq_restarts=".($g_ktpSequenceRestarts{shot_miss} || 0), 1);
 			}
 		}
 
@@ -5436,6 +5443,8 @@ sub ktpCheckWrittenSchema
 		");
 	};
 	if (!$result) {
+		# A library that dies on a failed read never reached its own counter.
+		$g_sql_error_count++ if ($@);
 		&printAlarm("KTP_SCHEMA_UNCHECKED",
 			"could not read the column list, so this build's writes were not checked against "
 			."the schema".($@ ? ": $@" : ""));
@@ -7395,42 +7404,46 @@ sub doEvent_KTPDamage
 	");
 
 	return "Damage SQL failed" if (!defined($rv));
-	ktpNoteDamageSequence($producer_matchid, $half, $producer_sequence, $event_epoch)
+	ktpNoteProducerSequence("damage", $producer_matchid, $half, $producer_sequence, $event_epoch)
 		if ($producer_context_error eq "");
 	return "Damage logged: attacker=$attacker_id victim=$victim_id weapon=$weapon damage=$damage capped=$damage_capped";
 }
 
-# The dedup key on ktp_damage_events cannot tell a replayed hit from a new one
-# when a game server restarts inside a half: the producer numbers from 1 again
-# and every hit at or below the old high-water mark is silently discarded. The
-# insert's return cannot show it (DBD::mysql reports found rows), so watch for
-# a sequence that goes back while the producer clock moves forward -- inside one
-# process both only rise, and a resent or late line carries its original clock.
-sub ktpNoteDamageSequence
+# The dedup keys on ktp_damage_events, ktp_shot_events and ktp_shot_miss_events
+# cannot tell a replayed row from a new one when a game server restarts inside a
+# half: each stream numbers from 1 again and every row at or below the old
+# high-water mark is silently discarded. The insert's return cannot show it
+# (DBD::mysql reports found rows), so watch for a sequence that goes back while
+# the producer clock moves forward -- inside one process both only rise, and a
+# resent or late line carries its original clock. Each stream has its own
+# counter, so each is judged, and reported, on its own.
+sub ktpNoteProducerSequence
 {
-	my ($matchid, $half, $sequence, $epoch) = @_;
-	return 0 if (!defined($matchid) || !defined($half) ||
+	my ($stream, $matchid, $half, $sequence, $epoch) = @_;
+	return 0 if (!defined($stream) || !defined($matchid) || !defined($half) ||
 		!defined($sequence) || $sequence !~ /^\d+$/ || $sequence < 1 ||
 		!defined($epoch) || $epoch !~ /^\d+$/);
 	$sequence = int($sequence);
 	$epoch = int($epoch);
-	my $key = join("\x1e", $s_addr, $matchid, int($half));
-	my $high = $g_ktpDamageSequenceHigh{$key};
+	my $now = time();
+	my $key = join("\x1e", $stream, $s_addr, $matchid, int($half));
+	my $high = $g_ktpProducerSequenceHigh{$key};
 	if (!defined($high)) {
-		%g_ktpDamageSequenceHigh = ()
-			if (scalar(keys %g_ktpDamageSequenceHigh) >= 512);
-		$g_ktpDamageSequenceHigh{$key} = { seq => $sequence, epoch => $epoch };
+		ktpEvictSequenceMarks($now)
+			if (scalar(keys %g_ktpProducerSequenceHigh) >= 512);
+		$g_ktpProducerSequenceHigh{$key} = { seq => $sequence, epoch => $epoch, seen => $now };
 		return 0;
 	}
+	$high->{seen} = $now;
 	if ($sequence <= $high->{seq} && $epoch > $high->{epoch}) {
-		$g_ktp_damage_seq_restart_count++;
-		&printAlarm("KTP_DAMAGE_SEQUENCE_RESTART",
-			"server $s_addr: match $matchid half ".int($half).": damage sequence went back to "
+		$g_ktpSequenceRestarts{$stream}++;
+		&printAlarm("KTP_SEQUENCE_RESTART",
+			"server $s_addr: match $matchid half ".int($half).": $stream sequence went back to "
 			."$sequence after reaching ".$high->{seq}." while the producer clock moved from "
-			.$high->{epoch}." to $epoch. The game server restarted inside this half; its hits "
-			."numbered up to ".$high->{seq}." collide with rows already stored and are discarded, "
-			."so this half's damage, and likely its shot and shot-miss rows, will be short.");
-		$g_ktpDamageSequenceHigh{$key} = { seq => $sequence, epoch => $epoch };
+			.$high->{epoch}." to $epoch. The game server restarted inside this half; its $stream "
+			."rows numbered up to ".$high->{seq}." collide with rows already stored and are "
+			."discarded, so this half's $stream rows will be short.");
+		$g_ktpProducerSequenceHigh{$key} = { seq => $sequence, epoch => $epoch, seen => $now };
 		return 1;
 	}
 	# A straggler from the old process can carry a higher sequence but an older
@@ -7440,6 +7453,21 @@ sub ktpNoteDamageSequence
 		$high->{epoch} = $epoch;
 	}
 	return 0;
+}
+
+# Make room for one mark. A half that has sent nothing for the context ceiling is
+# over; if every mark is live, drop only the least recently seen, never all of them.
+sub ktpEvictSequenceMarks
+{
+	my ($now) = @_;
+	for my $key (keys %g_ktpProducerSequenceHigh) {
+		delete $g_ktpProducerSequenceHigh{$key}
+			if ($g_ktpProducerSequenceHigh{$key}{seen} + $KTP_CONTEXT_MAX_IDLE < $now);
+	}
+	return if (scalar(keys %g_ktpProducerSequenceHigh) < 512);
+	my ($oldest) = sort { $g_ktpProducerSequenceHigh{$a}{seen} <=> $g_ktpProducerSequenceHigh{$b}{seen}
+		|| $a cmp $b } keys %g_ktpProducerSequenceHigh;
+	delete $g_ktpProducerSequenceHigh{$oldest};
 }
 
 sub doEvent_KTPPosition
@@ -7699,6 +7727,8 @@ sub doEvent_KTPShot
 		", ".$wire_rw->($rw_want).
 		", ".$wire_tgt_shift.")";
 	push(@g_ktpShotQueue, $value);
+	ktpNoteProducerSequence("shot", $producer_matchid, $half, $producer_sequence, $event_epoch)
+		if (ktpHasExplicitProducerContext($producer_matchid));
 	flushShotEvents() if (scalar(@g_ktpShotQueue) >= $g_ktp_shot_queue_size);
 
 	return "Shot queued: player=$player_id weapon=$weapon_id pos=$x,$y,$z";
@@ -7877,6 +7907,8 @@ sub doEvent_KTPShotMiss
 		", ".int($p->{event_epoch} // 0).", $wire_sequence".
 		", FROM_UNIXTIME(".int($p->{event_epoch} // 0).")".")";
 	push(@g_ktpShotMissQueue, $value);
+	ktpNoteProducerSequence("shot_miss", $p->{matchid}, $half, $p->{sequence}, $p->{event_epoch})
+		if (ktpHasExplicitProducerContext($p->{matchid}));
 	flushShotMissEvents() if (scalar(@g_ktpShotMissQueue) >= $g_ktp_shot_miss_queue_size);
 
 	return "Shot miss queued: player=$player_id shot_sequence=$wire_shot_sequence traces=$wire_traces";

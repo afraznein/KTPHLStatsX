@@ -2,23 +2,27 @@
 
 ## [Unreleased]
 
-### Added - alarms for damage the dedup key discards, and for columns the database lacks
+### Added - alarms for rows the dedup keys discard, and for columns the database lacks
 
 Needs a daemon restart with no match live. No migration.
 
-- **A game server that restarts inside a half raises `KTP_DAMAGE_SEQUENCE_RESTART`.** The damage
-  dedup key includes the producer's sequence, which starts again at 1 in a new game-server process.
-  When the same match and half carry on (a crash, then the same queue id replayed on the same
-  server), every hit numbered at or below the old high-water mark collides with a stored row and is
-  discarded with no log line. The daemon now spots a damage sequence that goes back while the
-  producer clock moves forward, and raises one alarm naming the server, match, half and how far the
-  collisions can reach. The count rides the `KTP_HEALTH` line as `damage_seq_restarts=`. The key is
-  unchanged, so those hits are still lost; this makes the loss visible.
+- **A game server that restarts inside a half raises `KTP_SEQUENCE_RESTART`, per stream.** The
+  damage, shot and shot-miss dedup keys each include the producer's per-stream sequence, which
+  starts again at 1 in a new game-server process. When the same match and half carry on (a crash,
+  then the same queue id replayed on the same server), every row numbered at or below that stream's
+  old high-water mark collides with a stored row and is discarded with no log line. The daemon now
+  spots a sequence that goes back while the producer clock moves forward, and raises one alarm per
+  stream naming the stream, server, match, half and how far the collisions can reach. The counts
+  ride the `KTP_HEALTH` line as `damage_seq_restarts=`, `shot_seq_restarts=` and
+  `shot_miss_seq_restarts=`. The keys are unchanged, so those rows are still lost; this makes the
+  loss visible. The marks are bounded at 512; a full table drops marks idle past the 30-minute
+  context ceiling, then only the least recently seen one.
 - **At startup the daemon checks the columns it writes.** One `information_schema.COLUMNS` read,
   under a 10 s execution-time hint, covers every `ktp_*` table the KTP paths write, the KTP columns
   on `hlstats_Events_Frags` and `hlstats_Events_PlayerActions`, and the stock event batch columns.
   Each missing column raises `KTP_SCHEMA_MISSING` by name (a missing table raises one alarm), and a
-  read that fails raises `KTP_SCHEMA_UNCHECKED`. It never refuses to start.
+  read that fails raises `KTP_SCHEMA_UNCHECKED` and counts toward `sql_failed=`. It never refuses
+  to start.
   `scripts/selftest-schema-columns.pl` holds the list to the shipped INSERTs and UPDATEs.
 
 ### Fixed - a database blip no longer kills the daemon, and a lost match end no longer tags later play

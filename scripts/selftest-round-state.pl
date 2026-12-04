@@ -151,7 +151,7 @@ sub doQuery {
         getProperties parseHalfNumber recordEvent
         ktpReopenReplayedHalfInterval ktpBoundaryTimeSql ktpBoundaryEndSql
         ktpDispatchMatchBoundary doEvent_KTPMatchStart doEvent_KTPHalfEnd
-        doEvent_KTPDamage ktpNoteDamageSequence doEvent_KTPFlagState
+        doEvent_KTPDamage ktpNoteProducerSequence ktpEvictSequenceMarks doEvent_KTPFlagState
         ktpIntOrNull ktpNumOrNull
         ktpValidateProducerEventClock ktpResolveProducerEventContext
         ktpResolveValidatedProducerEventContext ktpHasExplicitProducerContext

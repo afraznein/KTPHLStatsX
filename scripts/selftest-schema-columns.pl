@@ -35,7 +35,9 @@ sub body_of {
     return "sub $name {$body\n}\n";
 }
 
-our (%g_eventTables, @queries, @query_results, @alarms, @logged, $query_dies);
+our (%g_eventTables, @queries, @query_results, @alarms, @logged, $query_dies,
+     $g_sql_error_count);
+$g_sql_error_count = 0;
 {
     my ($tables) = ($PLIB =~ /^(%g_eventTables = \(.*?^\);)/ms);
     die "could not extract %g_eventTables from HLstats.plib" if (!defined($tables));
@@ -177,8 +179,10 @@ like($alarms[0] // '', qr/^KTP_SCHEMA_UNCHECKED could not read/, 'and says the c
 
 reset_state();
 $query_dies = 1;
+$g_sql_error_count = 0;
 $rv = eval { ktpCheckWrittenSchema() };
 is($rv, -1, 'a library whose doQuery dies on failure does not stop the daemon either');
+is($g_sql_error_count, 1, 'and its failure is counted, since that library never reached its own counter');
 like($alarms[0] // '', qr/^KTP_SCHEMA_UNCHECKED could not read/, 'and reports it the same way');
 
 # --- wiring in the shipped file --------------------------------------------------
@@ -186,6 +190,9 @@ my ($loop_at) = ($SOURCE =~ /(.*?)^while \(\$loop = &getLine\(\)\) \{/ms);
 like($loop_at, qr/^&ktpCheckWrittenSchema\(\);/m, 'the check runs at startup, before the main loop');
 my ($after_connect) = ($SOURCE =~ /^&doConnect;\n(.*?)^while \(\$loop/ms);
 like($after_connect // '', qr/^&ktpCheckWrittenSchema\(\);/m, 'after the database connection is up');
+my ($after_reset) = ($SOURCE =~ /^\$g_sql_error_count = 0;\n(.*?)^while \(\$loop/ms);
+like($after_reset // '', qr/^&ktpCheckWrittenSchema\(\);/m,
+    'and after the health counters are zeroed, so its failure still counts');
 unlike(body_of('ktpCheckWrittenSchema'), qr/\b(?:die|exit)\b/, 'and nothing in it stops the daemon');
 
 done_testing();
