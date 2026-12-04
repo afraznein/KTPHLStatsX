@@ -7429,7 +7429,7 @@ sub ktpNoteDamageSequence
 			."$sequence after reaching ".$high->{seq}." while the producer clock moved from "
 			.$high->{epoch}." to $epoch. The game server restarted inside this half; its hits "
 			."numbered up to ".$high->{seq}." collide with rows already stored and are discarded, "
-			."so this half's damage will be short.");
+			."so this half's damage, and likely its shot and shot-miss rows, will be short.");
 		$g_ktpDamageSequenceHigh{$key} = { seq => $sequence, epoch => $epoch };
 		return 1;
 	}
