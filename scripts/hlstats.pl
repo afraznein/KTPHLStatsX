@@ -2309,6 +2309,12 @@ $g_sql_error_count = 0;
 $g_sql_retry_count = 0;
 $g_ktp_lasthealth  = 0;
 
+# KTP: the newest line seen per sequenced stream and server/match/half, for
+# spotting a producer that restarted inside the half (its rows then collide
+# with stored ones), and how often that happened per stream.
+%g_ktpProducerSequenceHigh = ();
+%g_ktpSequenceRestarts = (damage => 0, shot => 0, shot_miss => 0);
+
 # KTP: In-memory accumulators for batching frag-related UPDATEs
 # Flushed every 30s, on shutdown, and before match stats aggregation
 %g_roles_accum = ();    # {game:code} => {kills => N, deaths => N}
@@ -2316,6 +2322,9 @@ $g_ktp_lasthealth  = 0;
 %g_maps_accum = ();     # {game:map}  => {kills => N, headshots => N}
 %g_ktpScoreAccum = ();  # {match_id}{player_id}{half_num} => score total
 $g_accum_lastflush = 0; # housekeeping-loop gate; see the flushAccumulators call site
+
+# After the health counters are zeroed, so a failed read here is still counted.
+&ktpCheckWrittenSchema();
 
 &printEvent("HLSTATSX", "HLstatsX:CE is now running ($g_mode mode, debug level $g_debug)", 1);
 
@@ -5149,13 +5158,18 @@ EOT
 		{
 			$g_ktp_lasthealth = $ev_daemontime;
 			my $unresolved = scalar(keys %g_ktpUnresolvedActions);
+			my $restarts = 0;
+			$restarts += $_ for (values %g_ktpSequenceRestarts);
 			if ($g_sql_error_count || $g_sql_retry_count || $unresolved ||
-				$g_ktp_unaggregated_count)
+				$g_ktp_unaggregated_count || $restarts)
 			{
 				&printEvent("KTP_HEALTH",
 					"sql_failed=$g_sql_error_count sql_retried=$g_sql_retry_count " .
 					"unresolved_actions=$unresolved " .
-					"unaggregated_matches=$g_ktp_unaggregated_count", 1);
+					"unaggregated_matches=$g_ktp_unaggregated_count " .
+					"damage_seq_restarts=".($g_ktpSequenceRestarts{damage} || 0)." " .
+					"shot_seq_restarts=".($g_ktpSequenceRestarts{shot} || 0)." " .
+					"shot_miss_seq_restarts=".($g_ktpSequenceRestarts{shot_miss} || 0), 1);
 			}
 		}
 
@@ -5261,6 +5275,213 @@ sub ktpAssertActionsSeeded
 	} else {
 		&printEvent("HLSTATSX", "Actions loaded for game '$game': $count", 1);
 	}
+}
+
+# KTP: Columns the KTP write paths name, by table. The daemon builds its writes
+# as strings, so a column the database lacks fails inside MySQL and the event is
+# gone; a database built from sql/ktp_schema.sql still needs every migration.
+# scripts/selftest-schema-columns.pl holds this list to the INSERTs and UPDATEs.
+sub ktpWrittenSchemaColumns
+{
+	my %tables = (
+		hlstats_Events_Frags => [qw(
+			headshot k_prone v_prone k_scope v_scope k_clip k_ammo v_clip v_ammo
+			is_last_flag_defense k_yaw k_pitch v_yaw v_pitch frag_context_recorded
+			frag_context_certified causal_parent_life_sequence game_time event_epoch
+			producer_match_id producer_half producer_sequence
+		)],
+		hlstats_Events_PlayerActions => [qw(
+			contester_count time_remaining is_capout break_context_recorded
+			producer_match_id producer_half producer_sequence producer_event_epoch
+			producer_game_time flag_index flag_name break_victim_id
+			break_incident_id
+		)],
+		ktp_aim_vis => [qw(
+			server_id match_id half player_id map_name interval_ms samples_known
+			samples_unpacked samples_unknown window_ms_sum window_ms_max
+			recorder_live game_time event_epoch producer_sequence event_time
+		)],
+		ktp_assist_events => [qw(
+			server_id match_id half map_name assister_id victim_id assister_pos_x
+			assister_pos_y assister_pos_z victim_pos_x victim_pos_y victim_pos_z
+			game_time event_epoch producer_sequence event_time
+			causal_parent_life_sequence causal_parent_frag_sequence
+		)],
+		ktp_capture_health => [qw(
+			server_id match_id half event_type attempted enqueued dropped emitted
+			daemon_received daemon_accepted daemon_rejected
+			correlation_failure_count sequence_first sequence_last
+			daemon_sequence_first daemon_sequence_last sequence_gap_count
+			duplicate_or_reordered_count repaired_count rejection_reasons
+			producer_sequence event_epoch event_time
+		)],
+		ktp_capture_manifests => [qw(
+			server_id match_id half map_name producer producer_version
+			schema_version capabilities position_interval buffer_entries
+			life_buffer_entries map_revision_algorithm map_revision_sha256
+			sv_maxunlag producer_sequence event_epoch event_time
+		)],
+		ktp_damage_events => [qw(
+			server_id match_id half attacker_id victim_id weapon damage
+			damage_capped hitplace health_before health_after damage_applied
+			producer_match_id producer_half producer_sequence game_time event_epoch
+			event_time
+		)],
+		ktp_duel_stats => [qw(
+			server_id match_id half map_name attacker_id attacker_userid victim_id
+			victim_userid kills deaths headshots teamkills shots hits damage
+			bh_generic bh_head bh_chest bh_stomach bh_leftarm bh_rightarm bh_leftleg
+			bh_rightleg event_epoch producer_sequence event_time
+		)],
+		ktp_flag_captures => [qw(
+			server_id match_id half player_id team flag_name event_time
+		)],
+		ktp_flag_positions => [qw(
+			server_id map_name flag_index flag_name origin_x origin_y default_owner
+			points_for_cap team_points timetocap identity_resolved last_match_id
+			last_half last_producer_sequence last_event_epoch
+		)],
+		ktp_flag_state_events => [qw(
+			server_id match_id half map_name flag_index flag_name owner_team
+			is_initial game_time round_time_left producer_sequence event_epoch
+			event_time
+		)],
+		ktp_grenade_entity_events => [qw(
+			server_id match_id half map_name entity_kind lifecycle_slot entindex
+			serial weapon_id weapon_type owner_player_id owner_engine_userid pos_x
+			pos_y pos_z game_time event_epoch producer_sequence event_time
+		)],
+		ktp_grenade_throw_events => [qw(
+			server_id match_id half map_name player_id engine_userid weapon_id
+			weapon_type pos_x pos_y pos_z yaw pitch game_time event_epoch
+			producer_sequence event_time
+		)],
+		ktp_life_events => [qw(
+			server_id match_id half map_name player_id player_slot engine_userid
+			boundary_kind reason team player_class round_live shots shots_hitscan
+			first_shot_delay game_time event_epoch producer_sequence event_time
+		)],
+		ktp_match_players => [qw(
+			match_id player_id steam_id player_name team joined_at
+		)],
+		ktp_match_stats => [qw(
+			match_id player_id half score kills deaths headshots team_kills suicides
+			damage
+		)],
+		ktp_matches => [qw(
+			match_id server_id map_name half match_type start_time end_time
+			end_status
+		)],
+		ktp_move_census => [qw(
+			server_id match_id half player_id map_name window_ms buckets
+			bucket_width taps taps_ground taps_air ground_ms_standing
+			ground_ms_ducked air_ms_ducked stam_tap_sum stam_tap_min steps_ground
+			steps_ladder sounds_water pmove_sounds step_timer_fires steps_ducked
+			ground_ms_ducked_silent air_ms_standing game_time event_epoch
+			producer_sequence event_time
+		)],
+		ktp_objective_attempt_events => [qw(
+			server_id match_id half map_name attempt_id event_kind lifecycle_slot
+			flag_index flag_name capturing_team owner_before allies_in_zone
+			axis_in_zone stop_reason progress peak_progress timetocap
+			round_time_left game_time event_epoch producer_sequence event_time
+		)],
+		ktp_player_state_events => [qw(
+			server_id match_id half map_name player_id engine_userid kind
+			player_class pos_x pos_y pos_z yaw game_time event_epoch
+			producer_sequence event_time
+		)],
+		ktp_position_samples => [qw(
+			server_id match_id half player_id team pos_x pos_y pos_z is_alive
+			is_spectator map_revision_sha256 game_time producer_sequence event_epoch
+			event_time
+		)],
+		ktp_score_events => [qw(
+			server_id match_id half map_name player_id engine_userid delta total
+			flag_index dll_index flag_name identity_resolved round_time_left
+			game_time event_epoch producer_sequence event_time
+		)],
+		ktp_shot_events => [qw(
+			server_id match_id half player_id weapon_id pos_x pos_y pos_z yaw pitch
+			prone map_name game_time event_epoch producer_sequence event_time
+			tgt_player_id tgt_health tgt_dead tgt_team shooter_team shot_ping
+			shot_loss cmd_traces trace_frac trace_flags trace_start_off
+			cmd_all_traces net_lerp net_dropped net_backup net_cmds shooter_flags
+			shooter_punch_pitch shooter_punch_yaw shooter_speed shooter_stamina
+			hitgroup rw_flags rw_depth rw_want tgt_shift
+		)],
+		ktp_shot_miss_events => [qw(
+			server_id match_id half player_id weapon_id shot_sequence cmd_traces_any
+			trace_frac trace_flags trace_ent trace_weapon_id ray_start_x ray_start_y
+			ray_start_z ray_aim_x ray_aim_y ray_aim_z ray_end_x ray_end_y ray_end_z
+			game_time event_epoch producer_sequence event_time
+		)],
+		ktp_team_membership_events => [qw(
+			server_id match_id half map_name player_id engine_userid team old_team
+			game_time event_epoch producer_sequence event_time
+		)],
+	);
+	for my $table (keys %g_eventTables) {
+		push @{$tables{"hlstats_Events_$table"}},
+			qw(eventTime serverId map match_id), @{$g_eventTables{$table}};
+	}
+	return \%tables;
+}
+
+# KTP: One read at startup, one alarm per missing column (or per missing table).
+# It never stops the daemon: an older HLstats.plib dies on a failed read, hence
+# the eval, and a schema gap is a reason to look, not a reason to drop all ingest.
+sub ktpCheckWrittenSchema
+{
+	my $expected = ktpWrittenSchemaColumns();
+	my $in = join(", ", map { "'".&quoteSQL($_)."'" } sort keys %{$expected});
+	my $result = eval {
+		&doQuery("
+			SELECT /*+ MAX_EXECUTION_TIME(10000) */ TABLE_NAME, COLUMN_NAME
+			FROM information_schema.COLUMNS
+			WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ($in)
+		");
+	};
+	if (!$result) {
+		# A library that dies on a failed read never reached its own counter.
+		$g_sql_error_count++ if ($@);
+		&printAlarm("KTP_SCHEMA_UNCHECKED",
+			"could not read the column list, so this build's writes were not checked against "
+			."the schema".($@ ? ": $@" : ""));
+		return -1;
+	}
+	my %have;
+	while (my ($table, $column) = $result->fetchrow_array) {
+		$have{lc($table)}{lc($column)} = 1;
+	}
+	$result->finish;
+	if (!%have) {
+		&printAlarm("KTP_SCHEMA_UNCHECKED",
+			"information_schema shows none of the ".scalar(keys %{$expected})." tables this "
+			."build writes; wrong database, or the account cannot see them");
+		return -1;
+	}
+	my $missing = 0;
+	for my $table (sort keys %{$expected}) {
+		my @cols = do { my %seen; grep { !$seen{$_}++ } @{$expected->{$table}} };
+		if (!$have{lc($table)}) {
+			$missing += scalar(@cols);
+			&printAlarm("KTP_SCHEMA_MISSING",
+				"table $table does not exist; every write to it (".scalar(@cols)
+				." columns) will fail and the events are lost. Apply its migration.");
+			next;
+		}
+		for my $column (@cols) {
+			next if ($have{lc($table)}{lc($column)});
+			$missing++;
+			&printAlarm("KTP_SCHEMA_MISSING",
+				"column $table.$column does not exist; writes naming it will fail and the "
+				."events are lost. Apply the migration that adds it.");
+		}
+	}
+	&printEvent("HLSTATSX", "Schema check: ".scalar(keys %{$expected})." tables, "
+		.($missing ? "$missing column(s) missing" : "every written column present"), 1);
+	return $missing;
 }
 
 # BEGIN KTP SIDE-EFFECT-FREE PLAYER IDENTITY
@@ -7183,7 +7404,70 @@ sub doEvent_KTPDamage
 	");
 
 	return "Damage SQL failed" if (!defined($rv));
+	ktpNoteProducerSequence("damage", $producer_matchid, $half, $producer_sequence, $event_epoch)
+		if ($producer_context_error eq "");
 	return "Damage logged: attacker=$attacker_id victim=$victim_id weapon=$weapon damage=$damage capped=$damage_capped";
+}
+
+# The dedup keys on ktp_damage_events, ktp_shot_events and ktp_shot_miss_events
+# cannot tell a replayed row from a new one when a game server restarts inside a
+# half: each stream numbers from 1 again and every row at or below the old
+# high-water mark is silently discarded. The insert's return cannot show it
+# (DBD::mysql reports found rows), so watch for a sequence that goes back while
+# the producer clock moves forward -- inside one process both only rise, and a
+# resent or late line carries its original clock. Each stream has its own
+# counter, so each is judged, and reported, on its own.
+sub ktpNoteProducerSequence
+{
+	my ($stream, $matchid, $half, $sequence, $epoch) = @_;
+	return 0 if (!defined($stream) || !defined($matchid) || !defined($half) ||
+		!defined($sequence) || $sequence !~ /^\d+$/ || $sequence < 1 ||
+		!defined($epoch) || $epoch !~ /^\d+$/);
+	$sequence = int($sequence);
+	$epoch = int($epoch);
+	my $now = time();
+	my $key = join("\x1e", $stream, $s_addr, $matchid, int($half));
+	my $high = $g_ktpProducerSequenceHigh{$key};
+	if (!defined($high)) {
+		ktpEvictSequenceMarks($now)
+			if (scalar(keys %g_ktpProducerSequenceHigh) >= 512);
+		$g_ktpProducerSequenceHigh{$key} = { seq => $sequence, epoch => $epoch, seen => $now };
+		return 0;
+	}
+	$high->{seen} = $now;
+	if ($sequence <= $high->{seq} && $epoch > $high->{epoch}) {
+		$g_ktpSequenceRestarts{$stream}++;
+		&printAlarm("KTP_SEQUENCE_RESTART",
+			"server $s_addr: match $matchid half ".int($half).": $stream sequence went back to "
+			."$sequence after reaching ".$high->{seq}." while the producer clock moved from "
+			.$high->{epoch}." to $epoch. The game server restarted inside this half; its $stream "
+			."rows numbered up to ".$high->{seq}." collide with rows already stored and are "
+			."discarded, so this half's $stream rows will be short.");
+		$g_ktpProducerSequenceHigh{$key} = { seq => $sequence, epoch => $epoch, seen => $now };
+		return 1;
+	}
+	# A straggler from the old process can carry a higher sequence but an older
+	# clock; it must not become the mark the new process is compared against.
+	if ($sequence > $high->{seq} && $epoch >= $high->{epoch}) {
+		$high->{seq} = $sequence;
+		$high->{epoch} = $epoch;
+	}
+	return 0;
+}
+
+# Make room for one mark. A half that has sent nothing for the context ceiling is
+# over; if every mark is live, drop only the least recently seen, never all of them.
+sub ktpEvictSequenceMarks
+{
+	my ($now) = @_;
+	for my $key (keys %g_ktpProducerSequenceHigh) {
+		delete $g_ktpProducerSequenceHigh{$key}
+			if ($g_ktpProducerSequenceHigh{$key}{seen} + $KTP_CONTEXT_MAX_IDLE < $now);
+	}
+	return if (scalar(keys %g_ktpProducerSequenceHigh) < 512);
+	my ($oldest) = sort { $g_ktpProducerSequenceHigh{$a}{seen} <=> $g_ktpProducerSequenceHigh{$b}{seen}
+		|| $a cmp $b } keys %g_ktpProducerSequenceHigh;
+	delete $g_ktpProducerSequenceHigh{$oldest};
 }
 
 sub doEvent_KTPPosition
@@ -7443,6 +7727,8 @@ sub doEvent_KTPShot
 		", ".$wire_rw->($rw_want).
 		", ".$wire_tgt_shift.")";
 	push(@g_ktpShotQueue, $value);
+	ktpNoteProducerSequence("shot", $producer_matchid, $half, $producer_sequence, $event_epoch)
+		if (ktpHasExplicitProducerContext($producer_matchid));
 	flushShotEvents() if (scalar(@g_ktpShotQueue) >= $g_ktp_shot_queue_size);
 
 	return "Shot queued: player=$player_id weapon=$weapon_id pos=$x,$y,$z";
@@ -7621,6 +7907,8 @@ sub doEvent_KTPShotMiss
 		", ".int($p->{event_epoch} // 0).", $wire_sequence".
 		", FROM_UNIXTIME(".int($p->{event_epoch} // 0).")".")";
 	push(@g_ktpShotMissQueue, $value);
+	ktpNoteProducerSequence("shot_miss", $p->{matchid}, $half, $p->{sequence}, $p->{event_epoch})
+		if (ktpHasExplicitProducerContext($p->{matchid}));
 	flushShotMissEvents() if (scalar(@g_ktpShotMissQueue) >= $g_ktp_shot_miss_queue_size);
 
 	return "Shot miss queued: player=$player_id shot_sequence=$wire_shot_sequence traces=$wire_traces";

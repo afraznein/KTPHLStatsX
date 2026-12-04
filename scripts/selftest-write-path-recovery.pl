@@ -99,7 +99,9 @@ $DBI::errstr = '';
         . body_of('hlstats.pl', 'ktpReportBatchRetry')
         . body_of('hlstats.pl', 'flushEventTable')
         . body_of('hlstats.pl', 'ktpPersistMatchScores')
-        . body_of('hlstats.pl', 'doEvent_KTPDamage');
+        . body_of('hlstats.pl', 'doEvent_KTPDamage')
+        . body_of('hlstats.pl', 'ktpNoteProducerSequence')
+        . body_of('hlstats.pl', 'ktpEvictSequenceMarks');
     eval "$code\n1;" or die "lifted source did not compile: $@";
 }
 

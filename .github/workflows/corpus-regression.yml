@@ -77,6 +77,10 @@ jobs:
         run: perl scripts/selftest-match-context-lifetime.pl
       - name: A database failure costs what it touches, says so, and writes nothing twice
         run: perl scripts/selftest-write-path-recovery.pl
+      - name: A game server restarting inside a half is reported per stream, since its colliding rows are not
+        run: perl scripts/selftest-producer-sequence-restart.pl
+      - name: Startup names every written column the database lacks, and never stops the daemon
+        run: perl scripts/selftest-schema-columns.pl
 
   migration-022-mysql:
     name: Migration 022 on production-parity MySQL

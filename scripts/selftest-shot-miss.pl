@@ -250,7 +250,8 @@ sub ktpWarnProducerClock { }
     no strict 'vars';
     no warnings 'redefine';
     my $code = "";
-    for my $sub (qw(ktpCaptureContextKey doEvent_KTPShotMiss flushShotMissEvents)) {
+    for my $sub (qw(ktpCaptureContextKey doEvent_KTPShotMiss flushShotMissEvents
+                    ktpNoteProducerSequence ktpEvictSequenceMarks)) {
         my $body = body_of($sub);
         die "could not extract sub $sub from hlstats.pl" if (!defined($body));
         $code .= "sub $sub {" . $body . "\n}\n";

@@ -141,6 +141,9 @@ my $desc = 'Stream x attempted 0 events while the half produced 9999 markers';
         'KTP_BOUNDARY_CLOCK',
         'KTP_CONTEXT_EXPIRED',
         'KTP_MATCH_UNAGGREGATED',
+        'KTP_SEQUENCE_RESTART',
+        'KTP_SCHEMA_UNCHECKED',
+        'KTP_SCHEMA_MISSING',
     );
     for my $needle (@expected) {
         like($source, qr/printAlarm\(.{0,200}?\Q$needle\E/s,
@@ -157,8 +160,9 @@ my $desc = 'Stream x attempted 0 events while the half produced 9999 markers';
     # A boundary clock fallback fires at most twice a half, and costs that
     # half's go-live capture rows when the backlog that caused it persists.
     # An expired context and an unaggregated match each fire once per match.
-    is($alarm_calls, 6,
-        'the alarm set is exactly the six bounded, data-loss conditions');
+    # A producer restart fires once per restart; the schema alarms only at start.
+    is($alarm_calls, 11,
+        'the alarm set is exactly the bounded, data-loss conditions named above');
 }
 
 done_testing();

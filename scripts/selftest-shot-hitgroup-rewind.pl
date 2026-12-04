@@ -54,7 +54,7 @@ sub ktpResolveShotTargetPlayerId { return 5150; }
     my $code = "";
     for my $sub (qw(ktpCaptureContextKey doEvent_KTPShot flushShotEvents
         ktpValidateCaptureManifestPayload ktpParseCaptureMarkerEnvelope
-        doEvent_KTPCaptureManifest)) {
+        doEvent_KTPCaptureManifest ktpNoteProducerSequence ktpEvictSequenceMarks)) {
         $code .= "sub $sub {" . body_of($sub) . "\n}\n";
     }
     eval $code . "1;" or die "handler eval failed: $@";
