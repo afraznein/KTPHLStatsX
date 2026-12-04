@@ -168,6 +168,12 @@ nothing distinguishes them until the events start. That silence is why
 `KTP_NO_ROW_MATCHED`: a write that matched nothing is otherwise
 indistinguishable from one that worked.
 
+At startup the daemon reads `information_schema.COLUMNS` once and raises one
+`KTP_SCHEMA_MISSING` alarm per column it writes that the database lacks (one per
+missing table). It still starts, so read the journal after a restart. The list
+lives in `ktpWrittenSchemaColumns`; `scripts/selftest-schema-columns.pl` fails
+when a new INSERT or UPDATE names a column the list does not.
+
 The ordering extends past this repo: seed `hlstats_Actions` and reload the daemon
 *before* shipping the KTPAMXX plugin that emits those actions, never after.
 
@@ -225,6 +231,11 @@ minutes the daemon also looks for matches from the last day with no
 `KTP_MATCH_UNAGGREGATED` alarm per match, and counts them as
 `unaggregated_matches=` on the `KTP_HEALTH` line. It reports them only. It never
 aggregates them, because with the end lost nobody knows which halves finished.
+
+A game server that restarts inside a half numbers its damage from 1 again, and the
+damage dedup key then discards every new hit at or below the old high-water mark.
+The daemon cannot keep those hits, but it raises `KTP_DAMAGE_SEQUENCE_RESTART`
+naming the match and half, and counts it as `damage_seq_restarts=` on `KTP_HEALTH`.
 
 ### Reading the data
 
