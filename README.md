@@ -177,6 +177,9 @@ through `recordEvent`:
   cache per player per match per half, plus the `half = 0` total. Damage is
   `SUM(ktp_damage_events.damage_capped)`; StatsMe remains the weapon-level
   shots/hits/damage breakdown, not the canonical match-damage source.
+  A half row can exist before `KTP_MATCH_END` holding only `score`, written at
+  `KTP_HALF_END` or at shutdown; its count columns are `NULL` until the match is
+  aggregated, so a row is not proof that its half was aggregated.
 - `ktp_damage_events` — per-hit ledger, capped and raw
 - `ktp_flag_captures` — per-player capture completions; multi-capper detection is
   a query-time `GROUP BY (flag_name, event_time)`, not a stored column
