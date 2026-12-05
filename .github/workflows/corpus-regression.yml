@@ -75,6 +75,9 @@ jobs:
         run: perl scripts/selftest-wave2-streams.pl
       - name: A match context ends and is rebuilt only on evidence, and every end is recorded
         run: perl scripts/selftest-match-context-lifetime.pl
+      # The database half of this file runs in the MySQL job below.
+      - name: The match-context SQL is lifted whole from the shipped subs
+        run: python3 scripts/selftest-match-context-sql.py
       - name: A database failure costs what it touches, says so, and writes nothing twice
         run: perl scripts/selftest-write-path-recovery.pl
       - name: A game server restarting inside a half is reported per stream, since its colliding rows are not
@@ -133,6 +136,10 @@ jobs:
         env:
           KTP_SELFTEST_MYSQL_IMAGE: mysql:8.0
         run: python3 scripts/selftest-flag-capture-backfill.py
+      - name: Match-context rebuild, expiry, unaggregated scan and score writes against MySQL 8.0
+        env:
+          KTP_SELFTEST_MYSQL_IMAGE: mysql:8.0
+        run: python3 scripts/selftest-match-context-sql.py
 
   # Deliberately NOT a dependency of corpus-regression. Making the lane `needs:`
   # this would leave the required `corpus-regression / Lane B` context skipped
