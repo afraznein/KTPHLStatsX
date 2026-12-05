@@ -234,7 +234,9 @@ the housekeeping pass drops it and raises a `KTP_CONTEXT_EXPIRED` alarm. That
 means the server's `KTP_MATCH_END` or `KTP_HALF_END` never arrived. The expiry
 also closes that half's open `ktp_matches` row at the last line that named the
 match, with `end_status = 'expired'`, and writes the match's in-memory scores,
-so an abandoned half stops reading as live. Every 5
+so an abandoned half stops reading as live. If a line names that match again,
+the expiry was wrong: the daemon reopens the half, restores the context and
+raises a second `KTP_CONTEXT_EXPIRED` saying so. Every 5
 minutes the daemon also looks for matches from the last day with no
 `ktp_match_stats` totals row and an hour of quiet, raises one
 `KTP_MATCH_UNAGGREGATED` alarm per match, and counts them as

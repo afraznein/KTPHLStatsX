@@ -62,6 +62,8 @@ for my $name (qw(KTP_CONTEXT_MAX_IDLE KTP_REBUILT_CONTEXT_DEADLINE KTP_LATE_HEAD
         "$name is assigned above the main loop, which never exits in daemon mode");
 }
 is(constant_of('KTP_CONTEXT_MAX_IDLE'), 1800, 'the idle ceiling is thirty minutes');
+like($loop_at, qr/^\$g_ktp_lastunaggregated = time\(\);/m,
+    'the first unaggregated scan waits an interval, so live servers rebuild their contexts first');
 is(constant_of('KTP_LATE_HEADSHOT_WINDOW'), 30,
     'the late-headshot window matches the 30 s its SQL already uses');
 cmp_ok(constant_of('KTP_UNAGGREGATED_SETTLE'), '>', constant_of('KTP_CONTEXT_MAX_IDLE'),
@@ -72,6 +74,8 @@ cmp_ok(constant_of('KTP_REBUILT_CONTEXT_DEADLINE'), '>', 2 * 300,
     'but not inside two back-to-back 300 s tech pauses, when a live half names nothing');
 
 # --- collaborators --------------------------------------------------------------
+our (%g_ktpExpiredContext, $persist_return);
+$persist_return = 0;
 our (%g_servers, %g_ktpMatchContext, %g_ktpLastBoundaryAt, %g_ktpContextRebuildDone,
      %g_ktpUnaggregatedReported, %g_ktpScoreAccum, $g_ktp_unaggregated_count,
      $g_ktpUnaggregatedSeeded, $g_stdin, $s_addr, @sql, @queries, @query_results,
@@ -97,7 +101,7 @@ sub printEvent { push(@logged, join(' ', map { defined($_) ? $_ : '' } @_[0, 1])
 sub printAlarm { push(@alarms, join(' ', map { defined($_) ? $_ : '' } @_[0, 1])); return 1; }
 sub flushEventTable { return; }
 sub flushAccumulators { return; }
-sub ktpPersistMatchScores { push(@persisted, [@_]); return 0; }
+sub ktpPersistMatchScores { push(@persisted, [@_]); return $persist_return; }
 
 {
     package FakeResult;
@@ -126,7 +130,7 @@ sub server {
 
 my $lifted = body_of('HLstats.plib', 'ktpValidMapName');
 for my $name (qw(ktpTouchMatchContext ktpExpireIdleMatchContexts ktpCloseExpiredInterval
-                 ktpRebuildMatchContext
+                 ktpReviveExpiredContext ktpBoundaryEndSql ktpRebuildMatchContext
                  ktpReportUnaggregatedMatches ktpBoundaryIsRecent ktpMatchEndStatus
                  ktpDispatchMatchBoundary ktpDamageExpr doEvent_KTPMatchEnd)) {
     $lifted .= body_of('hlstats.pl', $name);
@@ -144,6 +148,8 @@ sub reset_state {
     %g_ktpContextRebuildDone = ();
     %g_ktpUnaggregatedReported = ();
     %g_ktpScoreAccum = ();
+    %g_ktpExpiredContext = ();
+    $persist_return = 0;
     $g_ktp_unaggregated_count = 0;
     $g_ktpUnaggregatedSeeded = 1;
     @sql = (); @queries = (); @query_results = (); @logged = (); @alarms = ();
@@ -185,13 +191,42 @@ my ($status_close) = grep { /SET end_status = 'expired'/ } @sql;
 my ($time_close) = grep { /SET end_time = / } @sql;
 like($status_close // '', qr/WHERE match_id = '\Q$MID\E'\s+AND server_id = 42\s+AND half = 2\s+AND end_time IS NULL AND end_status IS NULL/,
     'the expired half is marked expired, on this server and half, only while it is open');
-like($time_close // '', qr/SET end_time = FROM_UNIXTIME\($NOW\) WHERE match_id = '\Q$MID\E'\s+AND server_id = 42\s+AND half = 2\s+AND end_time IS NULL/,
+like($time_close // '', qr/SET end_time = GREATEST\(start_time, FROM_UNIXTIME\($NOW\)\) WHERE match_id = '\Q$MID\E'\s+AND server_id = 42\s+AND half = 2\s+AND end_time IS NULL/,
     'and closed at the last line that named it, not at the expiry');
 ok((grep { $sql[$_] =~ /end_status = 'expired'/ } 0 .. $#sql)[0] <
    (grep { $sql[$_] =~ /SET end_time/ } 0 .. $#sql)[0],
     'the status goes first, since the close removes the row from the open-row filter');
 is_deeply(\@persisted, [[$MID]], 'its scores are written');
 ok(!exists($g_ktpScoreAccum{$MID}), 'and leave memory with it');
+
+# --- 2b. a match named again after expiry was not dead: reopen it ----------------
+@sql = (); @alarms = ();
+$g_ktpContextRebuildDone{$A} = 1;
+ktpTouchMatchContext('"p<1><STEAM_0:0:1><Allies>" killed "q<2><STEAM_0:0:2><Axis>" with "garand"', $NOW + 4000);
+ok(!defined($g_ktpMatchContext{$A}), 'a line naming no match does not revive it');
+ktpTouchMatchContext('"p<1><STEAM_0:0:1><Allies>" triggered "damage" (matchid "'.$MID.'") (half "2")', $NOW + 4001);
+is($g_ktpMatchContext{$A}{match_id}, $MID, 'a line naming the expired match revives its context');
+is($g_ktpMatchContext{$A}{half_num}, 2, 'with its half');
+is($g_ktpMatchContext{$A}{last_seen_at}, $NOW + 4001, 'and a fresh idle clock');
+like($sql[0] // '', qr/SET end_time = NULL, end_status = NULL\s+WHERE match_id = '\Q$MID\E'\s+AND server_id = 42\s+AND half = 2\s+AND end_status = 'expired'/,
+    'and reopens only the half this daemon expired');
+like($alarms[0] // '', qr/named again after its context expired/, 'saying the expiry was wrong');
+ok(!defined($g_ktpExpiredContext{$A}), 'once');
+
+reset_state();
+$g_ktpExpiredContext{$A} = { match_id => $MID, half_num => 2 };
+$g_ktpContextRebuildDone{$A} = 1;
+ktpTouchMatchContext('KTP_MATCH_START (matchid "'.$MID.'") (map "dod_anzio") (half "2nd")', $NOW);
+ok(!defined($g_ktpMatchContext{$A}) && !defined($g_ktpExpiredContext{$A}),
+    'a boundary line, even one naming the match, sets the context itself and forgets the expired one');
+is(scalar(@sql), 0, 'and reopens nothing');
+
+reset_state();
+$g_ktpMatchContext{$A} = { match_id => $MID, half_num => 2, last_seen_at => $NOW };
+$g_ktpScoreAccum{$MID} = { 7 => { 2 => 5 } };
+$persist_return = -1;
+ktpExpireIdleMatchContexts($NOW + 1 + $KTP_CONTEXT_MAX_IDLE);
+ok(exists($g_ktpScoreAccum{$MID}), 'a failed score write at expiry keeps the scores for the shutdown flush');
 like($alarms[0] // '', qr/interval closed as 'expired'/, 'the alarm says the interval was closed');
 
 reset_state();
@@ -237,7 +272,7 @@ ktpExpireIdleMatchContexts($NOW + $KTP_REBUILT_CONTEXT_DEADLINE + 1);
 ok(!defined($g_ktpMatchContext{$A}), 'and not a second past it');
 like($alarms[0] // '', qr/^KTP_CONTEXT_EXPIRED .*was rebuilt after a restart and no line named it/,
     'with an alarm saying it was never confirmed');
-ok(scalar(grep { /SET end_time = FROM_UNIXTIME\($NOW\)/ } @sql),
+ok(scalar(grep { /SET end_time = GREATEST\(start_time, FROM_UNIXTIME\($NOW\)\)/ } @sql),
     'and its interval closed at the rebuild');
 
 reset_state();

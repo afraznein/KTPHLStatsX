@@ -2285,7 +2285,10 @@ if ($g_global_chat == 1) {
 # Matches already reported as never aggregated, so each is reported once.
 %g_ktpUnaggregatedReported = ();
 $g_ktp_unaggregated_count = 0;
-$g_ktp_lastunaggregated = 0;
+# Deferred one interval, so servers rebuild their contexts before the first scan.
+$g_ktp_lastunaggregated = time();
+# The last expired context per server, revived if its match is named again.
+%g_ktpExpiredContext = ();
 # The first scan after a start finds what the previous process already reported.
 $g_ktpUnaggregatedSeeded = 0;
 
@@ -8796,6 +8799,15 @@ sub ktpTouchMatchContext
 	my ($line, $now) = @_;
 	my $ctx = $g_ktpMatchContext{$s_addr};
 	if (!defined($ctx)) {
+		my $expired = $g_ktpExpiredContext{$s_addr};
+		if (defined($expired)) {
+			if ($line =~ /KTP_(?:MATCH_START|MATCH_END|HALF_END)\s/) {
+				delete $g_ktpExpiredContext{$s_addr};
+			} elsif (index($line, '(matchid "'.$expired->{match_id}.'")') >= 0) {
+				ktpReviveExpiredContext($now);
+				return;
+			}
+		}
 		return if ($g_stdin || $g_ktpContextRebuildDone{$s_addr});
 		# A boundary line sets or clears the context itself.
 		if ($line =~ /KTP_(?:MATCH_START|MATCH_END|HALF_END)\s/) {
@@ -8835,10 +8847,35 @@ sub ktpExpireIdleMatchContexts
 			."until the next KTP_MATCH_START.");
 		delete $g_ktpMatchContext{$addr};
 		ktpCloseExpiredInterval($addr, $mid, $half, $ctx->{last_seen_at});
+		$g_ktpExpiredContext{$addr} = { %$ctx };
 		next if (grep { ($_->{match_id} // "") eq $mid } values %g_ktpMatchContext);
-		ktpPersistMatchScores($mid);
-		delete $g_ktpScoreAccum{$mid};
+		# A failed write keeps the scores for the shutdown flush to retry.
+		delete $g_ktpScoreAccum{$mid} if (ktpPersistMatchScores($mid) >= 0);
 	}
+}
+
+# A line naming an expired match means the expiry was wrong (a long pause, a
+# log outage): reopen the half so its later lines still prove into it.
+sub ktpReviveExpiredContext
+{
+	my ($now) = @_;
+	my $exp = delete $g_ktpExpiredContext{$s_addr};
+	my $server = $g_servers{$s_addr};
+	my $half = int($exp->{half_num} || 0);
+	if (defined($server) && defined($server->{'id'}) && $server->{'id'} =~ /^\d+$/ && $half >= 1) {
+		&execNonQuery("UPDATE ktp_matches SET end_time = NULL, end_status = NULL
+			WHERE match_id = '".quoteSQL($exp->{match_id})."'
+			AND server_id = ".int($server->{'id'})."
+			AND half = $half
+			AND end_status = 'expired'");
+	}
+	my %ctx = %$exp;
+	delete $ctx{rebuilt_unconfirmed};
+	$ctx{last_seen_at} = $now;
+	$g_ktpMatchContext{$s_addr} = \%ctx;
+	&printAlarm("KTP_CONTEXT_EXPIRED", "server $s_addr: match ".$exp->{match_id}." half $half "
+		."was named again after its context expired. Context and ktp_matches interval reopened; "
+		."its earlier expiry alarm was wrong.");
 }
 
 # A lost end otherwise leaves the half open for good, and an open interval
@@ -8855,7 +8892,8 @@ sub ktpCloseExpiredInterval
 		AND end_time IS NULL";
 	# Its own statement and first, so a database without the column still closes the interval.
 	&execNonQuery("UPDATE ktp_matches SET end_status = 'expired' $where AND end_status IS NULL");
-	return &execNonQuery("UPDATE ktp_matches SET end_time = FROM_UNIXTIME(".int($last_seen_at).") $where");
+	return &execNonQuery("UPDATE ktp_matches SET end_time = "
+		.&ktpBoundaryEndSql("FROM_UNIXTIME(".int($last_seen_at).")")." $where");
 }
 
 # After a daemon restart the open half is still in ktp_matches. Trust it only

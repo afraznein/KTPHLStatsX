@@ -77,8 +77,12 @@ for `$KTP_CONTEXT_MAX_IDLE` with a `KTP_CONTEXT_EXPIRED` alarm. Two rules:
   A rebuilt context stays `rebuilt_unconfirmed` until a line names its match,
   and expires at `$KTP_REBUILT_CONTEXT_DEADLINE` while it is.
 - Expiry closes the half's open `ktp_matches` row (`end_status = 'expired'`)
-  and writes the match's scores. Leaving it open would let the interval proof
-  keep accepting lines carrying that id into the dead match.
+  and writes the match's scores, so the restart precheck, the rebuild and the
+  unaggregated scan stop reading an abandoned half as live. A closed half also
+  refuses every later producer line for it, so a wrong expiry would cost the
+  rest of a live half: `ktpReviveExpiredContext` reopens it on the first
+  non-boundary line that names the match again. Keep that path if you touch
+  the deadline or the ceiling.
 The OT exits that used to skip `KTP_MATCH_END` are fixed upstream: every
 KTPMatchHandler teardown now goes through `ktp_match_teardown_notify`, which
 logs it unconditionally. What remains is a dropped datagram or a game server
