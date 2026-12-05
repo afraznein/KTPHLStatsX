@@ -170,8 +170,10 @@ through `recordEvent`:
   `end_status`). `end_status` (migration 056) is why the match ended: `completed` for a plain end,
   or the status or reason `KTP_MATCH_END` named (`cancelled`, `forcereset`, `abandoned`,
   `abandoned_2nd_half`, `test`, ...). It is written on every half row of the match. `NULL` means no
-  end was seen: the match predates the column, or its `KTP_MATCH_END` never arrived. Every kind is
-  aggregated the same way, so filter on it when a cancelled match should not count.
+  end was seen: the match predates the column, or its `KTP_MATCH_END` never arrived. `expired` also
+  means no end was seen: the daemon closed that half itself after a silence (30 minutes, or 11 for a
+  context rebuilt after a restart) with no line naming the match, at the last line that did. Every kind is aggregated the same way, so filter on it when a
+  cancelled match should not count.
 - `ktp_match_players` — roster per match (steam_id, team, joined_at)
 - `ktp_match_stats` — derived kills/deaths/headshots/teamkills/suicides/damage/score
   cache per player per match per half, plus the `half = 0` total. Damage is
