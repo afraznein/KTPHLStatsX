@@ -9087,39 +9087,62 @@ sub ktpMatchEndStatus
 	return "unrecognised";
 }
 
-# Writes per-half scores for one match, or for one half of it, from the
-# in-memory accumulator. Only players already in ktp_match_players get a row,
-# which is the same set KTP_MATCH_END aggregates; the aggregation upsert leaves
-# score alone, so a value written here survives it.
+# Adds the accumulated scores and drops what it wrote, because the accumulator
+# restarts empty and a replacing write would erase earlier ones. Rows go only to
+# ktp_match_players; counts stay NULL until KTP_MATCH_END aggregates them.
 sub ktpPersistMatchScores
 {
 	my ($matchid, $only_half) = @_;
 	return 0 if (!defined($matchid) || !defined($g_ktpScoreAccum{$matchid}));
+	my $accum = $g_ktpScoreAccum{$matchid};
+	my $q_matchid = quoteSQL($matchid);
+	# Unlisted players stay in memory; an unreadable list keeps everyone.
+	my $listed_result = &doQuery("
+		SELECT player_id FROM ktp_match_players
+		WHERE match_id = '$q_matchid'
+	");
+	return 0 if (!$listed_result);
+	my %listed = ();
+	while (my $row = $listed_result->fetchrow_hashref()) {
+		$listed{$row->{player_id}} = 1 if (defined($row->{player_id}));
+	}
+	$listed_result->finish();
+
 	my %by_half = ();
-	foreach my $pid (keys %{$g_ktpScoreAccum{$matchid}}) {
-		next if ($pid !~ /^\d+$/);
-		foreach my $h (keys %{$g_ktpScoreAccum{$matchid}{$pid}}) {
+	foreach my $pid (keys %$accum) {
+		next if ($pid !~ /^\d+$/ || !$listed{$pid});
+		foreach my $h (keys %{$accum->{$pid}}) {
 			next if ($h !~ /^\d+$/ || $h < 1);
 			next if (defined($only_half) && $h != $only_half);
-			my $sc = int($g_ktpScoreAccum{$matchid}{$pid}{$h} || 0);
-			next if ($sc == 0);
+			my $sc = int($accum->{$pid}{$h} || 0);
+			if ($sc == 0) {
+				delete $accum->{$pid}{$h};
+				next;
+			}
 			$by_half{$h}{$pid} = $sc;
 		}
 	}
-	my $q_matchid = quoteSQL($matchid);
 	my $written = 0;
 	foreach my $h (sort { $a <=> $b } keys %by_half) {
 		my @pids = sort { $a <=> $b } keys %{$by_half{$h}};
 		my $case = join(" ", map { "WHEN $_ THEN ".$by_half{$h}{$_} } @pids);
 		my $rv = &execNonQuery("
-			INSERT INTO ktp_match_stats (match_id, player_id, half, score)
-			SELECT mp.match_id, mp.player_id, ".int($h).", CASE mp.player_id $case END
+			INSERT INTO ktp_match_stats
+				(match_id, player_id, half, kills, deaths, headshots,
+				 team_kills, suicides, damage, score)
+			SELECT mp.match_id, mp.player_id, ".int($h).",
+				NULL, NULL, NULL, NULL, NULL, NULL, CASE mp.player_id $case END
 			FROM ktp_match_players mp
 			WHERE mp.match_id = '$q_matchid'
 			AND mp.player_id IN (".join(",", @pids).")
-			ON DUPLICATE KEY UPDATE score = VALUES(score)
+			ON DUPLICATE KEY UPDATE score = COALESCE(score, 0) + VALUES(score)
 		");
-		$written++ if (defined($rv));
+		next if (!defined($rv));
+		$written++;
+		delete $accum->{$_}{$h} foreach (@pids);
+	}
+	foreach my $pid (keys %$accum) {
+		delete $accum->{$pid} if (!%{$accum->{$pid}});
 	}
 	return $written;
 }
@@ -9290,18 +9313,7 @@ sub doEvent_KTPMatchEnd
 				suicides = VALUES(suicides), damage = VALUES(damage)
 		");
 
-		# Update score from in-memory accumulator
-		if (defined($g_ktpScoreAccum{$matchid})) {
-			foreach my $pid (keys %{$g_ktpScoreAccum{$matchid}}) {
-				my $sc = $g_ktpScoreAccum{$matchid}{$pid}{$half_num} || 0;
-				next if ($sc == 0);
-				&execNonQuery("
-					UPDATE ktp_match_stats SET score = $sc
-					WHERE match_id = '$q_matchid'
-					AND player_id = $pid AND half = $half_num
-				");
-			}
-		}
+		ktpPersistMatchScores($matchid, $half_num);
 	}
 
 	# Insert total row (half=0) by summing per-half rows

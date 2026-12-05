@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+### Fixed - a stored half score adds up across restarts, and a score-only row no longer reads as a played half
+
+Needs a daemon restart with no match live. No migration.
+
+- **Every per-half score write now adds to the stored score.** `ktpPersistMatchScores` used to
+  replace it, and the accumulator starts empty after a restart, so a half-end write after a restart
+  overwrote what shutdown had written for the same half. It now adds (`score = COALESCE(score, 0) +
+  VALUES(score)`) and drops what it wrote from memory, at `KTP_HALF_END`, `KTP_MATCH_END` and
+  shutdown alike; the match-end per-player `UPDATE ... SET score` is gone and calls the same helper.
+  It reads `ktp_match_players` first: a player not listed yet keeps the score in memory for a later
+  write, and an unreadable list or a failed write keeps everything.
+- **A score-only half row holds `NULL` counts, not zeros.** Between `KTP_HALF_END` and
+  `KTP_MATCH_END`, and for good when the end is lost, the row the score write creates used to read
+  `kills = 0`, `deaths = 0`, `damage = 0`. Those columns are now written `NULL`; aggregation sets
+  them at match end and leaves the score alone.
+
 ### Added - alarms for rows the dedup keys discard, and for columns the database lacks
 
 Needs a daemon restart with no match live. No migration.
