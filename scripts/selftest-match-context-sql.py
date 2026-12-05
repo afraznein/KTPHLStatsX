@@ -49,7 +49,7 @@ sub constant_of {
     return $v;
 }
 our (%g_servers, %g_ktpMatchContext, %g_ktpScoreAccum, %g_ktpContextRebuildDone,
-     %g_ktpUnaggregatedReported, $g_ktpUnaggregatedSeeded, $g_ktp_unaggregated_count,
+     %g_ktpUnaggregatedReported, %g_ktpExpiredContext, $g_ktpUnaggregatedSeeded, $g_ktp_unaggregated_count,
      $s_addr, $KTP_CONTEXT_MAX_IDLE, $KTP_UNAGGREGATED_LOOKBACK, $KTP_UNAGGREGATED_SETTLE,
      @emitted, @rows);
 $KTP_CONTEXT_MAX_IDLE = constant_of('KTP_CONTEXT_MAX_IDLE');
@@ -75,7 +75,7 @@ sub execNonQuery { push(@emitted, [$tag, $_[0]]); return 1; }
     no strict 'vars';
     my $code = body_of('HLstats.plib', 'ktpValidMapName');
     $code .= body_of('hlstats.pl', $_) for qw(ktpRebuildMatchContext ktpReportUnaggregatedMatches
-        ktpCloseExpiredInterval ktpPersistMatchScores);
+        ktpCloseExpiredInterval ktpReviveExpiredContext ktpBoundaryEndSql ktpPersistMatchScores);
     eval "$code\n1;" or die "lifted source did not compile: $@";
 }
 $tag = 'rebuild'; @rows = ();
@@ -84,6 +84,9 @@ $tag = 'scan'; @rows = ();
 ktpReportUnaggregatedMatches();
 $tag = 'close'; @rows = ();
 ktpCloseExpiredInterval('A', 'fx-exp', 1, __EXPIRED_AT__);
+$tag = 'revive';
+%g_ktpExpiredContext = (A => { match_id => 'fx-exp', half_num => 1 });
+ktpReviveExpiredContext(1);
 $tag = 'persist'; @rows = ({ player_id => 101 });
 %g_ktpScoreAccum = ('fx-done' => { 101 => { 1 => 7 } });
 ktpPersistMatchScores('fx-done', 1);
@@ -112,6 +115,7 @@ class LiftedShape(unittest.TestCase):
         self.assertEqual(len(STMTS.get("rebuild", [])), 1)
         self.assertEqual(len(STMTS.get("scan", [])), 1)
         self.assertEqual(len(STMTS.get("close", [])), 2)
+        self.assertEqual(len(STMTS.get("revive", [])), 1)
         self.assertEqual(len(STMTS.get("persist", [])), 2, "membership read, then the score write")
         self.assertEqual(len(STMTS.get("persist_again", [])), 2)
 
@@ -126,8 +130,9 @@ class LiftedShape(unittest.TestCase):
         self.assertRegex(STMTS["scan"][0], r"INTERVAL \d+ SECOND\s+AND s\.id IS NULL")
 
     def test_control_a_missing_sub_fails_the_driver(self):
-        bad = PERL_DRIVER.replace("ktpCloseExpiredInterval ktpPersistMatchScores",
-                                  "ktpCloseExpiredInterval ktpNoSuchSubAnywhere")
+        bad = PERL_DRIVER.replace("ktpBoundaryEndSql ktpPersistMatchScores",
+                                  "ktpBoundaryEndSql ktpNoSuchSubAnywhere")
+        self.assertNotEqual(bad, PERL_DRIVER, "the control must actually change the driver")
         r = subprocess.run(["perl", "-", str(HERE)], input=bad, capture_output=True, text=True)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("could not extract sub ktpNoSuchSubAnywhere", r.stderr)
@@ -247,6 +252,22 @@ class Database(unittest.TestCase):
         self.sql(";\n".join(STMTS["close"]) + ";")
         self.assertEqual(self.sql("SELECT end_status FROM ktp_matches WHERE match_id = 'fx-exp' AND half = 1;"),
                          "completed", "a closed half is never re-marked")
+
+    def test_revive_reopens_only_a_half_this_daemon_expired(self):
+        self.sql(half("fx-exp", 1, SERVER_ID, "NOW() - INTERVAL 1 HOUR"))
+        self.sql(";\n".join(STMTS["close"]) + ";")
+        self.sql(STMTS["revive"][0] + ";")
+        self.assertEqual(self.sql("SELECT IFNULL(end_time, 'NULL'), IFNULL(end_status, 'NULL') FROM ktp_matches;"),
+                         "NULL\tNULL", "the expired half is open again")
+        self.sql("UPDATE ktp_matches SET end_time = NOW(), end_status = 'completed';")
+        self.sql(STMTS["revive"][0] + ";")
+        self.assertEqual(self.sql("SELECT end_status FROM ktp_matches;"), "completed",
+                         "control: a half that really ended is never reopened")
+
+    def test_close_never_lands_before_the_start(self):
+        self.sql(half("fx-exp", 1, SERVER_ID, f"FROM_UNIXTIME({EXPIRED_AT} + 5)"))
+        self.sql(";\n".join(STMTS["close"]) + ";")
+        self.assertEqual(self.sql("SELECT end_time = start_time FROM ktp_matches;"), "1")
 
     def test_score_write_adds_and_leaves_counts_null(self):
         self.sql(roster("fx-done", 101))
