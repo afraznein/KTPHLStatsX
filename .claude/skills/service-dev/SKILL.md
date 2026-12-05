@@ -74,6 +74,11 @@ for `$KTP_CONTEXT_MAX_IDLE` with a `KTP_CONTEXT_EXPIRED` alarm. Two rules:
 - The rebuild after a restart trusts an open `ktp_matches` row only when it is
   the server's single open row, on the current map, and younger than the same
   ceiling. Loosening any of the three would rebuild a match whose end was lost.
+  A rebuilt context stays `rebuilt_unconfirmed` until a line names its match,
+  and expires at `$KTP_REBUILT_CONTEXT_DEADLINE` while it is.
+- Expiry closes the half's open `ktp_matches` row (`end_status = 'expired'`)
+  and writes the match's scores. Leaving it open would let the interval proof
+  keep accepting lines carrying that id into the dead match.
 The OT exits that used to skip `KTP_MATCH_END` are fixed upstream: every
 KTPMatchHandler teardown now goes through `ktp_match_teardown_notify`, which
 logs it unconditionally. What remains is a dropped datagram or a game server

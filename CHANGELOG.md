@@ -2,6 +2,34 @@
 
 ## [Unreleased]
 
+### Fixed - an expired match closes its half, a rebuilt context must be confirmed, and the unaggregated alarm fires only on real losses
+
+Needs a daemon restart with no match live. No migration (migration 056's `end_status` must already
+be applied, which it is in production).
+
+- **An expired context closes its `ktp_matches` half.** When a context goes 30 minutes with no line
+  naming its match, the daemon now sets that server's open row for the match and half to
+  `end_status = 'expired'` and `end_time` = the last line that named it, then writes and drops the
+  match's in-memory scores (unless another server still holds the same match id). Before, the row
+  stayed open for good: the live-match precheck reported it as live, the producer interval proof
+  kept accepting lines carrying that id into the dead match, and the half's score waited for a clean
+  shutdown.
+- **A context rebuilt after a restart is provisional.** It expires after 11 minutes
+  (`$KTP_REBUILT_CONTEXT_DEADLINE`) unless a line names the match, which lifts it to the normal
+  30-minute ceiling. A live half names its match every few seconds; 11 minutes clears two
+  back-to-back 5-minute tech pauses, the longest a live half goes without naming it. Before, a half
+  whose end was lost during the restart tagged inter-half warmup or pub frags into the match for up
+  to 30 minutes.
+- **`KTP_MATCH_UNAGGREGATED` fires only on a real loss.** It reports a match whose end was lost
+  (`end_status` NULL or `expired`), or whose end arrived with rostered players and no totals row (a
+  failed aggregation). A match that ended with no enemy frag, such as an early cancel, has nothing
+  to aggregate and is no longer reported. The alarm text says which case it is.
+- **A restart no longer re-raises every unaggregated match of the last day.** The first scan after a
+  start raises one summary alarm naming what was already missing, without moving
+  `unaggregated_matches=`; later scans report new matches as before.
+- **`KTP_HEALTH` prints when a counter changes**, not every 5 minutes while any is non-zero. The
+  ingest monitor reads the last line in its window as lifetime totals, so it is unaffected.
+
 ### Fixed - a stored half score adds up across restarts, and a score-only row no longer reads as a played half
 
 Needs a daemon restart with no match live. No migration.

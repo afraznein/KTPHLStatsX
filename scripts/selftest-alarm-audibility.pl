@@ -160,8 +160,9 @@ my $desc = 'Stream x attempted 0 events while the half produced 9999 markers';
     # A boundary clock fallback fires at most twice a half, and costs that
     # half's go-live capture rows when the backlog that caused it persists.
     # An expired context and an unaggregated match each fire once per match.
-    # A producer restart fires once per restart; the schema alarms only at start.
-    is($alarm_calls, 11,
+    # A producer restart fires once per restart; the schema alarms and the
+    # unaggregated backlog summary only at start.
+    is($alarm_calls, 12,
         'the alarm set is exactly the bounded, data-loss conditions named above');
 }
 
