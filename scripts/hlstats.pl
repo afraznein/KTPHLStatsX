@@ -9090,6 +9090,7 @@ sub ktpMatchEndStatus
 # Adds the accumulated scores and drops what it wrote, because the accumulator
 # restarts empty and a replacing write would erase earlier ones. Rows go only to
 # ktp_match_players; counts stay NULL until KTP_MATCH_END aggregates them.
+# Returns the statements written, or -1 when anything was kept back by a failure.
 sub ktpPersistMatchScores
 {
 	my ($matchid, $only_half) = @_;
@@ -9101,7 +9102,7 @@ sub ktpPersistMatchScores
 		SELECT player_id FROM ktp_match_players
 		WHERE match_id = '$q_matchid'
 	");
-	return 0 if (!$listed_result);
+	return -1 if (!$listed_result);
 	my %listed = ();
 	while (my $row = $listed_result->fetchrow_hashref()) {
 		$listed{$row->{player_id}} = 1 if (defined($row->{player_id}));
@@ -9123,6 +9124,7 @@ sub ktpPersistMatchScores
 		}
 	}
 	my $written = 0;
+	my $failed = 0;
 	foreach my $h (sort { $a <=> $b } keys %by_half) {
 		my @pids = sort { $a <=> $b } keys %{$by_half{$h}};
 		my $case = join(" ", map { "WHEN $_ THEN ".$by_half{$h}{$_} } @pids);
@@ -9135,16 +9137,19 @@ sub ktpPersistMatchScores
 			FROM ktp_match_players mp
 			WHERE mp.match_id = '$q_matchid'
 			AND mp.player_id IN (".join(",", @pids).")
-			ON DUPLICATE KEY UPDATE score = COALESCE(score, 0) + VALUES(score)
+			ON DUPLICATE KEY UPDATE score = COALESCE(ktp_match_stats.score, 0) + VALUES(score)
 		");
-		next if (!defined($rv));
+		if (!defined($rv)) {
+			$failed = 1;
+			next;
+		}
 		$written++;
 		delete $accum->{$_}{$h} foreach (@pids);
 	}
 	foreach my $pid (keys %$accum) {
 		delete $accum->{$pid} if (!%{$accum->{$pid}});
 	}
-	return $written;
+	return $failed ? -1 : $written;
 }
 
 # A context buffered just before KTP_MATCH_END can arrive after the canonical
@@ -9252,6 +9257,7 @@ sub doEvent_KTPMatchEnd
 	# timing, while ktp_damage_events is recorded at hit time with match + half.
 	# damage_capped is the competitive damage definition (actual useful HP,
 	# capped at 100 per hit), shared with composite_v2.
+	my $aggregation_failed = 0;
 	foreach my $half_num (@halves) {
 		my $ledger = &doQuery("
 			SELECT 1 FROM ktp_damage_events
@@ -9265,7 +9271,7 @@ sub doEvent_KTPMatchEnd
 		}
 		my $damage_expr = &ktpDamageExpr($ledger_has_rows);
 
-		&execNonQuery("
+		my $aggregated = &execNonQuery("
 			INSERT INTO ktp_match_stats
 				(match_id, player_id, half, kills, deaths, headshots,
 				 team_kills, suicides, damage, score)
@@ -9313,11 +9319,17 @@ sub doEvent_KTPMatchEnd
 				suicides = VALUES(suicides), damage = VALUES(damage)
 		");
 
+		$aggregation_failed = 1 if (!defined($aggregated));
 		ktpPersistMatchScores($matchid, $half_num);
 	}
 
+	# A total summed over a half that never aggregated would hide the failure
+	# from the unaggregated scan, so leave the match without one.
+	&printEvent("SQL_ERROR", "doEvent_KTPMatchEnd: a half of $matchid failed to aggregate; "
+		."no total written", 1) if ($aggregation_failed);
+
 	# Insert total row (half=0) by summing per-half rows
-	if (scalar(@halves) && $halves[0] != 0) {
+	if (!$aggregation_failed && scalar(@halves) && $halves[0] != 0) {
 		&execNonQuery("
 			INSERT INTO ktp_match_stats
 				(match_id, player_id, half, kills, deaths, headshots,

@@ -217,7 +217,7 @@ like($sql[0], qr/\(match_id, player_id, half, kills, deaths, headshots,\s+team_k
     'naming every count column, so none takes the 0 default');
 like($sql[0], qr/FROM ktp_match_players mp\s+WHERE mp\.match_id = 'KTP-9'\s+AND mp\.player_id IN \(7\)/,
     'for players the match aggregates, so no row appears that aggregation would not make');
-like($sql[0], qr/ON DUPLICATE KEY UPDATE score = COALESCE\(score, 0\) \+ VALUES\(score\)\s*$/,
+like($sql[0], qr/ON DUPLICATE KEY UPDATE score = COALESCE\(ktp_match_stats\.score, 0\) \+ VALUES\(score\)\s*$/,
     'adding to a stored score and touching nothing else');
 ok(!exists($g_ktpScoreAccum{'KTP-9'}{7}{1}), 'what was written leaves memory');
 is($g_ktpScoreAccum{'KTP-9'}{7}{2}, 6, 'and the half still running stays');
@@ -244,13 +244,13 @@ is($g_ktpScoreAccum{'KTP-9'}{9}{1}, 5, 'and the other keeps the score for a late
 
 @sql = ();
 @listed_players = ();
-is(ktpPersistMatchScores('KTP-9', 1), 0, 'an unreadable player list writes nothing');
+is(ktpPersistMatchScores('KTP-9', 1), -1, 'an unreadable player list writes nothing, and says so');
 is($g_ktpScoreAccum{'KTP-9'}{9}{1}, 5, 'and drops nothing');
 
 @sql = ();
 @listed_players = (9);
 $exec_return = undef;
-is(ktpPersistMatchScores('KTP-9', 1), 0, 'a failed write is not counted');
+is(ktpPersistMatchScores('KTP-9', 1), -1, 'a failed write reads as a failure');
 is($g_ktpScoreAccum{'KTP-9'}{9}{1}, 5, 'and keeps the score for the next write');
 $exec_return = 1;
 my $aggregate = body_of('hlstats.pl', 'doEvent_KTPMatchEnd');

@@ -17,6 +17,9 @@ Needs a daemon restart with no match live. No migration.
   `KTP_MATCH_END`, and for good when the end is lost, the row the score write creates used to read
   `kills = 0`, `deaths = 0`, `damage = 0`. Those columns are now written `NULL`; aggregation sets
   them at match end and leaves the score alone.
+- **A half that fails to aggregate leaves the match without a totals row**, with an `SQL_ERROR`
+  line, so the unaggregated-match scan still reports it instead of a total summed over score-only
+  rows.
 
 ### Added - alarms for rows the dedup keys discard, and for columns the database lacks
 
