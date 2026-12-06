@@ -195,22 +195,70 @@ for my $pair (['flushShotEvents', 'ktp_shot_events'], ['flushShotMissEvents', 'k
         "$flush retries its rows when the batch fails");
 }
 
-# --- 4. scores survive a half end and a shutdown --------------------------------
-@sql = ();
+# --- 4. scores survive a half end and a shutdown, and add up across them ---------
+our (@listed_players, @score_reads);
+{
+    no warnings 'redefine';
+    *doQuery = sub {
+        push(@score_reads, $_[0]);
+        return undef if (!@listed_players);
+        return FakeStatement->new(1, [map { { player_id => $_ } } @listed_players]);
+    };
+}
+@sql = (); @score_reads = ();
+@listed_players = (7, 8);
 %g_ktpScoreAccum = ('KTP-9' => { 7 => { 1 => 4, 2 => 6 }, 8 => { 1 => 0, 2 => 2 } });
 is(ktpPersistMatchScores('KTP-9', 1), 1, 'one statement for the half that ended');
-like($sql[0], qr/SELECT mp\.match_id, mp\.player_id, 1, CASE mp\.player_id WHEN 7 THEN 4 END/,
+like($score_reads[0], qr/SELECT player_id FROM ktp_match_players\s+WHERE match_id = 'KTP-9'/,
+    'after reading which players the match aggregates');
+like($sql[0], qr/SELECT mp\.match_id, mp\.player_id, 1,\s+NULL, NULL, NULL, NULL, NULL, NULL, CASE mp\.player_id WHEN 7 THEN 4 END/,
     'carrying only that half and only non-zero scores');
+like($sql[0], qr/\(match_id, player_id, half, kills, deaths, headshots,\s+team_kills, suicides, damage, score\)/,
+    'naming every count column, so none takes the 0 default');
 like($sql[0], qr/FROM ktp_match_players mp\s+WHERE mp\.match_id = 'KTP-9'\s+AND mp\.player_id IN \(7\)/,
     'for players the match aggregates, so no row appears that aggregation would not make');
-like($sql[0], qr/ON DUPLICATE KEY UPDATE score = VALUES\(score\)\s*$/, 'touching only score');
+like($sql[0], qr/ON DUPLICATE KEY UPDATE score = COALESCE\(ktp_match_stats\.score, 0\) \+ VALUES\(score\)\s*$/,
+    'adding to a stored score and touching nothing else');
+ok(!exists($g_ktpScoreAccum{'KTP-9'}{7}{1}), 'what was written leaves memory');
+is($g_ktpScoreAccum{'KTP-9'}{7}{2}, 6, 'and the half still running stays');
+
 @sql = ();
-is(ktpPersistMatchScores('KTP-9'), 2, 'at shutdown every half is written');
-like($sql[1], qr/WHEN 7 THEN 6 WHEN 8 THEN 2/, 'both players of half 2');
+is(ktpPersistMatchScores('KTP-9', 1), 0, 'writing the same half again writes nothing');
+$g_ktpScoreAccum{'KTP-9'}{7}{1} = 12;
+is(ktpPersistMatchScores('KTP-9', 1), 1, 'until more score arrives for it');
+like($sql[0], qr/WHEN 7 THEN 12 END/, 'and then only the new score is added');
+
+@sql = ();
+is(ktpPersistMatchScores('KTP-9'), 1, 'at shutdown every remaining half is written');
+like($sql[0], qr/, 2,\s+NULL.*WHEN 7 THEN 6 WHEN 8 THEN 2/s, 'both players of half 2');
+ok(!exists($g_ktpScoreAccum{'KTP-9'}{7}) && !exists($g_ktpScoreAccum{'KTP-9'}{8}),
+    'and a player with nothing left is dropped');
 is(ktpPersistMatchScores('NOPE'), 0, 'control: a match with no scores writes nothing');
+
+@sql = ();
+@listed_players = (7);
+%g_ktpScoreAccum = ('KTP-9' => { 7 => { 1 => 3 }, 9 => { 1 => 5 } });
+is(ktpPersistMatchScores('KTP-9', 1), 1, 'a player not yet in ktp_match_players gets no row');
+like($sql[0], qr/IN \(7\)/, 'only the listed one is written');
+is($g_ktpScoreAccum{'KTP-9'}{9}{1}, 5, 'and the other keeps the score for a later write');
+
+@sql = ();
+@listed_players = ();
+is(ktpPersistMatchScores('KTP-9', 1), -1, 'an unreadable player list writes nothing, and says so');
+is($g_ktpScoreAccum{'KTP-9'}{9}{1}, 5, 'and drops nothing');
+
+@sql = ();
+@listed_players = (9);
+$exec_return = undef;
+is(ktpPersistMatchScores('KTP-9', 1), -1, 'a failed write reads as a failure');
+is($g_ktpScoreAccum{'KTP-9'}{9}{1}, 5, 'and keeps the score for the next write');
+$exec_return = 1;
 my $aggregate = body_of('hlstats.pl', 'doEvent_KTPMatchEnd');
 my ($per_half) = ($aggregate =~ /COALESCE\(s\.suicides, 0\), \$damage_expr, 0.*?ON DUPLICATE KEY UPDATE(.*?)"\);/s);
 unlike($per_half // 'score', qr/score/, 'the aggregation upsert leaves a written score alone');
+like($aggregate, qr/\) dmg ON p\.playerId = dmg\.playerId.*?ktpPersistMatchScores\(\$matchid, \$half_num\);\n\t\}/s,
+    'a match end adds each half through the same helper, after that half is aggregated');
+unlike($aggregate, qr/UPDATE ktp_match_stats SET score/, 'and never replaces a stored score');
 like(body_of('hlstats.pl', 'doEvent_KTPHalfEnd'), qr/ktpPersistMatchScores\(\$matchid, \$half_num\);/,
     'a half end writes its half');
 like(body_of('hlstats.pl', 'flushAll'), qr/ktpPersistMatchScores\(\$_\) foreach \(keys %g_ktpScoreAccum\);\n\t\t%g_ktpScoreAccum = \(\);/,

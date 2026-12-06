@@ -300,6 +300,15 @@ is(scalar(grep { /SET end_time = NOW\(\)/ } @sql), 1, 'and the interval is still
 like(join("\n", @logged), qr/aggregation skipped/, 'and the skip is reported');
 
 reset_state();
+$exec_return = undef;
+run_match_end('completed', [1, 2]);
+$exec_return = 1;
+is(scalar(grep { /SELECT match_id, player_id, 0,/ } @sql), 0,
+    'when a half fails to aggregate, no total is written, so the scan still sees the match');
+like(join("
+", @logged), qr/failed to aggregate; no total written/, 'and the skip is reported');
+
+reset_state();
 run_match_end(undef, []);
 is(scalar(grep { /INSERT INTO ktp_match_stats/ } @sql), 1,
     'control: a readable but empty half list keeps the old half-0 path');
