@@ -3,14 +3,18 @@
 #
 # Covers the shipped code that decides how long receipt-time match tagging lasts:
 #   - a context with no line naming its match for the idle ceiling is dropped,
-#     loudly, so a lost KTP_MATCH_END stops tagging pub play into a dead match
+#     loudly, so a lost KTP_MATCH_END stops tagging pub play into a dead match;
+#     its open ktp_matches interval is closed as 'expired' and its scores written
 #   - after a restart, a context is rebuilt from the server's single open, recent
-#     ktp_matches row on the current map, and from nothing else
+#     ktp_matches row on the current map, and from nothing else, and is dropped
+#     at a much shorter deadline unless a line names the match
 #   - both log shapes of the three boundary lines go through one dispatcher, and
 #     KTP_MATCH_END's status or reason reaches ktp_matches.end_status
 #   - a match end whose half list cannot be read is left unaggregated, not
 #     aggregated into an all-zero total
-#   - matches that never aggregated are reported once each
+#   - matches that never aggregated are reported once each, only when the end
+#     was lost or its aggregation did not land, and not again after a restart
+#   - the health line prints when a counter moves, not while one is non-zero
 #   - the late-headshot refresh runs only just after a boundary
 #
 #   perl scripts/selftest-match-context-lifetime.pl        # exit 0 = pass
@@ -51,25 +55,35 @@ sub constant_of {
 
 # --- the bounds, read from the shipped source ----------------------------------
 my ($loop_at) = ($SOURCE{'hlstats.pl'} =~ /(.*?)^while \(\$loop = &getLine\(\)\) \{/ms);
-for my $name (qw(KTP_CONTEXT_MAX_IDLE KTP_LATE_HEADSHOT_WINDOW
+for my $name (qw(KTP_CONTEXT_MAX_IDLE KTP_REBUILT_CONTEXT_DEADLINE KTP_LATE_HEADSHOT_WINDOW
                  KTP_UNAGGREGATED_CHECK_INTERVAL KTP_UNAGGREGATED_LOOKBACK
                  KTP_UNAGGREGATED_SETTLE)) {
     like($loop_at, qr/^our \$\Q$name\E\s*=\s*\d+\s*;/m,
         "$name is assigned above the main loop, which never exits in daemon mode");
 }
 is(constant_of('KTP_CONTEXT_MAX_IDLE'), 1800, 'the idle ceiling is thirty minutes');
+like($loop_at, qr/^\$g_ktp_lastunaggregated = time\(\);/m,
+    'the first unaggregated scan waits an interval, so live servers rebuild their contexts first');
 is(constant_of('KTP_LATE_HEADSHOT_WINDOW'), 30,
     'the late-headshot window matches the 30 s its SQL already uses');
 cmp_ok(constant_of('KTP_UNAGGREGATED_SETTLE'), '>', constant_of('KTP_CONTEXT_MAX_IDLE'),
     'a match must sit quiet past the idle ceiling before a missing total counts');
+cmp_ok(constant_of('KTP_REBUILT_CONTEXT_DEADLINE'), '<', constant_of('KTP_CONTEXT_MAX_IDLE'),
+    'an unconfirmed rebuilt context is dropped well before the idle ceiling');
+cmp_ok(constant_of('KTP_REBUILT_CONTEXT_DEADLINE'), '>', 2 * 300,
+    'but not inside two back-to-back 300 s tech pauses, when a live half names nothing');
 
 # --- collaborators --------------------------------------------------------------
+our (%g_ktpExpiredContext, $persist_return);
+$persist_return = 0;
 our (%g_servers, %g_ktpMatchContext, %g_ktpLastBoundaryAt, %g_ktpContextRebuildDone,
      %g_ktpUnaggregatedReported, %g_ktpScoreAccum, $g_ktp_unaggregated_count,
-     $g_stdin, $s_addr, @sql, @queries, @query_results, @logged, @alarms,
-     @persisted, $exec_return, $KTP_CONTEXT_MAX_IDLE, $KTP_LATE_HEADSHOT_WINDOW,
+     $g_ktpUnaggregatedSeeded, $g_stdin, $s_addr, @sql, @queries, @query_results,
+     @logged, @alarms, @persisted, $exec_return, $KTP_CONTEXT_MAX_IDLE,
+     $KTP_REBUILT_CONTEXT_DEADLINE, $KTP_LATE_HEADSHOT_WINDOW,
      $KTP_UNAGGREGATED_LOOKBACK, $KTP_UNAGGREGATED_SETTLE, @handled);
 $KTP_CONTEXT_MAX_IDLE = constant_of('KTP_CONTEXT_MAX_IDLE');
+$KTP_REBUILT_CONTEXT_DEADLINE = constant_of('KTP_REBUILT_CONTEXT_DEADLINE');
 $KTP_LATE_HEADSHOT_WINDOW = constant_of('KTP_LATE_HEADSHOT_WINDOW');
 $KTP_UNAGGREGATED_LOOKBACK = constant_of('KTP_UNAGGREGATED_LOOKBACK');
 $KTP_UNAGGREGATED_SETTLE = constant_of('KTP_UNAGGREGATED_SETTLE');
@@ -87,7 +101,7 @@ sub printEvent { push(@logged, join(' ', map { defined($_) ? $_ : '' } @_[0, 1])
 sub printAlarm { push(@alarms, join(' ', map { defined($_) ? $_ : '' } @_[0, 1])); return 1; }
 sub flushEventTable { return; }
 sub flushAccumulators { return; }
-sub ktpPersistMatchScores { push(@persisted, [@_]); return 0; }
+sub ktpPersistMatchScores { push(@persisted, [@_]); return $persist_return; }
 
 {
     package FakeResult;
@@ -115,7 +129,8 @@ sub server {
 }
 
 my $lifted = body_of('HLstats.plib', 'ktpValidMapName');
-for my $name (qw(ktpTouchMatchContext ktpExpireIdleMatchContexts ktpRebuildMatchContext
+for my $name (qw(ktpTouchMatchContext ktpExpireIdleMatchContexts ktpCloseExpiredInterval
+                 ktpReviveExpiredContext ktpBoundaryEndSql ktpRebuildMatchContext
                  ktpReportUnaggregatedMatches ktpBoundaryIsRecent ktpMatchEndStatus
                  ktpDispatchMatchBoundary ktpDamageExpr doEvent_KTPMatchEnd)) {
     $lifted .= body_of('hlstats.pl', $name);
@@ -132,7 +147,11 @@ sub reset_state {
     %g_ktpLastBoundaryAt = ();
     %g_ktpContextRebuildDone = ();
     %g_ktpUnaggregatedReported = ();
+    %g_ktpScoreAccum = ();
+    %g_ktpExpiredContext = ();
+    $persist_return = 0;
     $g_ktp_unaggregated_count = 0;
+    $g_ktpUnaggregatedSeeded = 1;
     @sql = (); @queries = (); @query_results = (); @logged = (); @alarms = ();
     @persisted = ();
     $s_addr = $A;
@@ -165,6 +184,69 @@ like($alarms[0] // '', qr/^KTP_CONTEXT_EXPIRED .*\Q$MID\E half 2/,
     'naming the match and half it was tagging');
 
 reset_state();
+$g_ktpMatchContext{$A} = { match_id => $MID, half_num => 2, last_seen_at => $NOW };
+$g_ktpScoreAccum{$MID} = { 7 => { 2 => 5 } };
+ktpExpireIdleMatchContexts($NOW + 1 + $KTP_CONTEXT_MAX_IDLE);
+my ($status_close) = grep { /SET end_status = 'expired'/ } @sql;
+my ($time_close) = grep { /SET end_time = / } @sql;
+like($status_close // '', qr/WHERE match_id = '\Q$MID\E'\s+AND server_id = 42\s+AND half = 2\s+AND end_time IS NULL AND end_status IS NULL/,
+    'the expired half is marked expired, on this server and half, only while it is open');
+like($time_close // '', qr/SET end_time = GREATEST\(start_time, FROM_UNIXTIME\($NOW\)\) WHERE match_id = '\Q$MID\E'\s+AND server_id = 42\s+AND half = 2\s+AND end_time IS NULL/,
+    'and closed at the last line that named it, not at the expiry');
+ok((grep { $sql[$_] =~ /end_status = 'expired'/ } 0 .. $#sql)[0] <
+   (grep { $sql[$_] =~ /SET end_time/ } 0 .. $#sql)[0],
+    'the status goes first, since the close removes the row from the open-row filter');
+is_deeply(\@persisted, [[$MID]], 'its scores are written');
+ok(!exists($g_ktpScoreAccum{$MID}), 'and leave memory with it');
+
+# --- 2b. a match named again after expiry was not dead: reopen it ----------------
+@sql = (); @alarms = ();
+$g_ktpContextRebuildDone{$A} = 1;
+ktpTouchMatchContext('"p<1><STEAM_0:0:1><Allies>" killed "q<2><STEAM_0:0:2><Axis>" with "garand"', $NOW + 4000);
+ok(!defined($g_ktpMatchContext{$A}), 'a line naming no match does not revive it');
+ktpTouchMatchContext('"p<1><STEAM_0:0:1><Allies>" triggered "damage" (matchid "'.$MID.'") (half "2")', $NOW + 4001);
+is($g_ktpMatchContext{$A}{match_id}, $MID, 'a line naming the expired match revives its context');
+is($g_ktpMatchContext{$A}{half_num}, 2, 'with its half');
+is($g_ktpMatchContext{$A}{last_seen_at}, $NOW + 4001, 'and a fresh idle clock');
+like($sql[0] // '', qr/SET end_time = NULL, end_status = NULL\s+WHERE match_id = '\Q$MID\E'\s+AND server_id = 42\s+AND half = 2\s+AND end_status = 'expired'/,
+    'and reopens only the half this daemon expired');
+like($alarms[0] // '', qr/named again after its context expired/, 'saying the expiry was wrong');
+ok(!defined($g_ktpExpiredContext{$A}), 'once');
+
+reset_state();
+$g_ktpExpiredContext{$A} = { match_id => $MID, half_num => 2 };
+$g_ktpContextRebuildDone{$A} = 1;
+ktpTouchMatchContext('KTP_MATCH_START (matchid "'.$MID.'") (map "dod_anzio") (half "2nd")', $NOW);
+ok(!defined($g_ktpMatchContext{$A}) && !defined($g_ktpExpiredContext{$A}),
+    'a boundary line, even one naming the match, sets the context itself and forgets the expired one');
+is(scalar(@sql), 0, 'and reopens nothing');
+
+reset_state();
+$g_ktpMatchContext{$A} = { match_id => $MID, half_num => 2, last_seen_at => $NOW };
+$g_ktpScoreAccum{$MID} = { 7 => { 2 => 5 } };
+$persist_return = -1;
+ktpExpireIdleMatchContexts($NOW + 1 + $KTP_CONTEXT_MAX_IDLE);
+ok(exists($g_ktpScoreAccum{$MID}), 'a failed score write at expiry keeps the scores for the shutdown flush');
+like($alarms[0] // '', qr/interval closed as 'expired'/, 'the alarm says the interval was closed');
+
+reset_state();
+$g_ktpMatchContext{$A} = { match_id => $MID, half_num => 2, last_seen_at => $NOW };
+$g_ktpMatchContext{$B} = { match_id => $MID, half_num => 2, last_seen_at => $NOW + $KTP_CONTEXT_MAX_IDLE };
+$g_ktpScoreAccum{$MID} = { 7 => { 2 => 5 } };
+ktpExpireIdleMatchContexts($NOW + 1 + $KTP_CONTEXT_MAX_IDLE);
+ok(!defined($g_ktpMatchContext{$A}) && defined($g_ktpMatchContext{$B}),
+    'control: only the idle server expires');
+is(scalar(@persisted), 0, 'and a match another server still holds keeps its scores in memory');
+ok(exists($g_ktpScoreAccum{$MID}), 'untouched');
+
+reset_state();
+$g_servers{$A} = { map => 'dod_anzio' };
+$g_ktpMatchContext{$A} = { match_id => $MID, half_num => 2, last_seen_at => $NOW };
+ktpExpireIdleMatchContexts($NOW + 1 + $KTP_CONTEXT_MAX_IDLE);
+is(scalar(grep { /UPDATE ktp_matches/ } @sql), 0, 'a server with no id writes no close');
+ok(!defined($g_ktpMatchContext{$A}), 'but the context still goes');
+
+reset_state();
 $g_ktpMatchContext{$A} = { match_id => $MID, half_num => 1 };
 ktpExpireIdleMatchContexts($NOW);
 is($g_ktpMatchContext{$A}{last_seen_at}, $NOW,
@@ -183,6 +265,37 @@ like($queries[0], qr/start_time >= NOW\(\) - INTERVAL $KTP_CONTEXT_MAX_IDLE SECO
 like($queries[0], qr/server_id = 42/, 'on this server');
 ktpTouchMatchContext('"p<1><STEAM_0:0:1><Allies>" killed "q<2><STEAM_0:0:2><Axis>" with "garand"', $NOW + 1);
 is(scalar(@queries), 1, 'and the lookup is not repeated on the next line');
+ok($g_ktpMatchContext{$A}{rebuilt_unconfirmed}, 'a line not naming the match leaves the rebuild unconfirmed');
+ktpExpireIdleMatchContexts($NOW + $KTP_REBUILT_CONTEXT_DEADLINE);
+ok(defined($g_ktpMatchContext{$A}), 'an unconfirmed rebuild lasts to its deadline');
+ktpExpireIdleMatchContexts($NOW + $KTP_REBUILT_CONTEXT_DEADLINE + 1);
+ok(!defined($g_ktpMatchContext{$A}), 'and not a second past it');
+like($alarms[0] // '', qr/^KTP_CONTEXT_EXPIRED .*was rebuilt after a restart and no line named it/,
+    'with an alarm saying it was never confirmed');
+ok(scalar(grep { /SET end_time = GREATEST\(start_time, FROM_UNIXTIME\($NOW\)\)/ } @sql),
+    'and its interval closed at the rebuild');
+
+reset_state();
+@query_results = ([{ match_id => $MID, half => 2, map_name => 'dod_anzio', match_type => 0 }]);
+ktpTouchMatchContext('x', $NOW);
+ktpTouchMatchContext('"p<1><STEAM_0:0:1><Allies>" triggered "damage" (matchid "'.$MID.'") (half "2")', $NOW + 60);
+ok(!$g_ktpMatchContext{$A}{rebuilt_unconfirmed}, 'the first line naming the match confirms the rebuild');
+is($g_ktpMatchContext{$A}{last_seen_at}, $NOW + 60, 'and refreshes it');
+ktpExpireIdleMatchContexts($NOW + 60 + $KTP_REBUILT_CONTEXT_DEADLINE + 1);
+ok(defined($g_ktpMatchContext{$A}), 'a confirmed rebuild then gets the full ceiling');
+ktpExpireIdleMatchContexts($NOW + 61 + $KTP_CONTEXT_MAX_IDLE);
+ok(!defined($g_ktpMatchContext{$A}), 'and no more');
+
+reset_state();
+@query_results = ([{ match_id => $MID, half => 2, map_name => 'dod_anzio', match_type => 0 }]);
+ktpTouchMatchContext('KTP_ROUND_LIVE (matchid "'.$MID.'")', $NOW);
+ok(defined($g_ktpMatchContext{$A}) && !$g_ktpMatchContext{$A}{rebuilt_unconfirmed},
+    'a rebuild triggered by a line naming the match is confirmed by that line');
+
+reset_state();
+@query_results = ([{ match_id => $MID, half => 2, map_name => 'dod_anzio', match_type => 0 }]);
+ktpTouchMatchContext('KTP_ROUND_LIVE (matchid "OTHER-1")', $NOW);
+ok($g_ktpMatchContext{$A}{rebuilt_unconfirmed}, 'control: a line naming another match does not');
 
 reset_state();
 @query_results = ([{ match_id => $MID, half => 1, map_name => 'DOD_ANZIO', match_type => 0 }]);
@@ -315,12 +428,14 @@ is(scalar(grep { /INSERT INTO ktp_match_stats/ } @sql), 1,
 
 # --- 6. unaggregated matches are reported once each ------------------------------
 reset_state();
-my $row = { match_id => 'KTP-LOST-1', halves => 2, open_halves => 1, end_status => undef, idle => 7200 };
-@query_results = ([$row, { match_id => $MID, halves => 1, open_halves => 1, idle => 4000 }]);
+my $row = { match_id => 'KTP-LOST-1', halves => 2, open_halves => 1, end_status => undef,
+            roster => 6, idle => 7200 };
+@query_results = ([$row, { match_id => $MID, halves => 1, open_halves => 1, roster => 4, idle => 4000 }]);
 $g_ktpMatchContext{$B} = { match_id => $MID };
 is(ktpReportUnaggregatedMatches(), 1, 'one match is reported');
-like($alarms[0] // '', qr/^KTP_MATCH_UNAGGREGATED match KTP-LOST-1 .*2 half row\(s\), 1 still open, end_status none/,
+like($alarms[0] // '', qr/^KTP_MATCH_UNAGGREGATED match KTP-LOST-1 .*2 half row\(s\), 1 still open, end_status none, 6 rostered/,
     'with what the scan saw');
+like($alarms[0] // '', qr/KTP_MATCH_END never arrived/, 'as a lost end');
 is(scalar(grep { /\Q$MID\E/ } @alarms), 0, 'a match a server still holds is never reported');
 is($g_ktp_unaggregated_count, 1, 'and the health counter moves');
 @query_results = ([$row]);
@@ -331,11 +446,50 @@ my $scan_sql = $queries[0];
 like($scan_sql, qr/s\.half = 0/, 'the scan keys on the totals row');
 like($scan_sql, qr/INTERVAL $KTP_UNAGGREGATED_SETTLE SECOND/, 'past the settle time');
 like($scan_sql, qr/INTERVAL $KTP_UNAGGREGATED_LOOKBACK SECOND/, 'within the lookback');
+like($scan_sql, qr/FROM ktp_match_players mp WHERE mp\.match_id = m\.match_id\) AS roster/,
+    'and counts who the match would aggregate');
 unlike($scan_sql, qr/hlstats_Events_/, 'and never touches a MyISAM event table');
 unlike(body_of('hlstats.pl', 'ktpReportUnaggregatedMatches'), qr/INSERT|UPDATE|execNonQuery/,
     'it reports and never repairs');
 like($SOURCE{'hlstats.pl'}, qr/unaggregated_matches=\$g_ktp_unaggregated_count/,
     'the count rides the KTP_HEALTH line the ingest monitor reads');
+
+reset_state();
+@query_results = ([
+    { match_id => 'KTP-CANCEL', halves => 1, open_halves => 0, end_status => 'cancelled', roster => 0, idle => 4000 },
+    { match_id => 'KTP-NOAGG', halves => 2, open_halves => 0, end_status => 'completed', roster => 8, idle => 4000 },
+    { match_id => 'KTP-EXPIRED', halves => 1, open_halves => 0, end_status => 'expired', roster => 0, idle => 4000 },
+]);
+is(ktpReportUnaggregatedMatches(), 2, 'an ended match with no enemy frag is not reported');
+is(scalar(grep { /KTP-CANCEL/ } @alarms), 0, 'so an ordinary cancel raises nothing');
+like(join("\n", @alarms), qr/match KTP-NOAGG .*arrived but the aggregation did not land/,
+    'an end that arrived for a rostered match with no totals is still reported, as a failed aggregation');
+like(join("\n", @alarms), qr/match KTP-EXPIRED .*end_status expired.*never arrived/,
+    'and an expired match is a lost end even with nobody rostered');
+
+reset_state();
+$g_ktpUnaggregatedSeeded = 0;
+@query_results = ([$row, { %$row, match_id => 'KTP-LOST-2' }]);
+is(ktpReportUnaggregatedMatches(), 0, 'the first scan after a start reports nothing per match');
+is(scalar(@alarms), 1, 'only one summary of what was already missing');
+like($alarms[0] // '', qr/^KTP_MATCH_UNAGGREGATED 2 match\(es\) .*already lacked totals when this process started: KTP-LOST-1, KTP-LOST-2/,
+    'naming them');
+is($g_ktp_unaggregated_count, 0, 'without moving the health counter');
+@query_results = ([$row, { %$row, match_id => 'KTP-LOST-3' }]);
+is(ktpReportUnaggregatedMatches(), 1, 'a match that goes quiet later is reported as usual');
+like($alarms[1] // '', qr/match KTP-LOST-3 /, 'by itself');
+
+reset_state();
+$g_ktpUnaggregatedSeeded = 0;
+@query_results = ([]);
+ktpReportUnaggregatedMatches();
+is(scalar(@alarms), 0, 'control: a clean start summarises nothing');
+
+# The counters never fall, so the line must print on a change, not while one is non-zero.
+my ($health_block) = ($SOURCE{'hlstats.pl'} =~ /(if \(\$g_ktp_lasthealth \+ 300 < \$ev_daemontime\).*?\n\t\t\})/s);
+like($health_block // '', qr/\$health ne \$g_ktp_last_health_line/, 'the health line prints only when it changed');
+like($health_block // '', qr/\$g_ktp_last_health_line = \$health;\s+&printEvent\("KTP_HEALTH", \$health, 1\);/,
+    'and remembers what it printed');
 
 # --- 7. the late-headshot refresh is gated on a recent boundary ----------------
 reset_state();

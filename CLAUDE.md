@@ -129,7 +129,9 @@ runs those queries back to back, so do not start one on a match evening.
 
 ⚠️ **A restart drops UDP for the whole fleet** — this one daemon tags every
 instance's events. Check for a live match before restarting: an open
-`ktp_matches` row with a NULL `end_time`, or recent `hlstats_Events_Frags`.
+`ktp_matches` row with a NULL `end_time` that started in the last few hours, or
+recent `hlstats_Events_Frags`. Rows left open by a lost end before the expiry
+closed them never close on their own, so an unwindowed check reports them as live.
 Players merely connected are fine; a match in progress is not.
 
 ## Service Management
@@ -220,17 +222,31 @@ row, but only if that row is on the server's current map and started less than
 30 minutes ago (`$KTP_CONTEXT_MAX_IDLE`). A half older than that keeps a NULL
 `match_id` for the rest of its receipt-time rows, as before. The rebuild logs
 `Match context rebuilt from ktp_matches` or `Declined to rebuild match context:
-<why>`.
+<why>`. A rebuilt context is provisional: unless a line names the match within
+11 minutes (`$KTP_REBUILT_CONTEXT_DEADLINE`, longer than two back-to-back tech
+pauses), it expires like any other. An open row found after a restart that
+followed the "no match live" rule is usually a half whose end was lost, so it
+should not keep tagging warmup or pub play for half an hour.
 
 A match context also ends on its own now. When 30 minutes pass with no line that
 names the match (`(matchid "<id>")`, which a live half sends every few seconds),
 the housekeeping pass drops it and raises a `KTP_CONTEXT_EXPIRED` alarm. That
-means the server's `KTP_MATCH_END` or `KTP_HALF_END` never arrived. Every 5
+means the server's `KTP_MATCH_END` or `KTP_HALF_END` never arrived. The expiry
+also closes that half's open `ktp_matches` row at the last line that named the
+match, with `end_status = 'expired'`, and writes the match's in-memory scores,
+so an abandoned half stops reading as live. If a line names that match again,
+the expiry was wrong: the daemon reopens the half, restores the context and
+raises a second `KTP_CONTEXT_EXPIRED` saying so. Every 5
 minutes the daemon also looks for matches from the last day with no
 `ktp_match_stats` totals row and an hour of quiet, raises one
 `KTP_MATCH_UNAGGREGATED` alarm per match, and counts them as
-`unaggregated_matches=` on the `KTP_HEALTH` line. It reports them only. It never
+`unaggregated_matches=` on the `KTP_HEALTH` line. It reports a match whose end
+was lost (`end_status` NULL or `expired`), or whose end arrived with players
+rostered but no totals landed; an ended match with no enemy frag has nothing to
+aggregate and is not reported. The first scan after a start sums up what was
+already missing in one alarm instead of re-raising each match. It never
 aggregates them, because with the end lost nobody knows which halves finished.
+`KTP_HEALTH` is checked every 5 minutes and printed only when a counter changed.
 
 A game server that restarts inside a half numbers its damage, shots and shot misses
 from 1 again, and each stream's dedup key then discards every new row at or below

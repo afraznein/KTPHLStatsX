@@ -1780,6 +1780,7 @@ our $KTP_REPLAY_REOPEN_MAX_AGE = 21600;    # seconds; an interval older than one
 our $KTP_BOUNDARY_EPOCH_MAX_LAG = 120;     # seconds a producer boundary may trail this clock; older is a replay, not a backlog
 our $KTP_BOUNDARY_EPOCH_MAX_LEAD = 2;      # seconds it may lead it; whole-second truncation alone gives one
 our $KTP_CONTEXT_MAX_IDLE = 1800;          # seconds with no line naming a server's match before its context is dropped
+our $KTP_REBUILT_CONTEXT_DEADLINE = 660;   # seconds a rebuilt context waits for its first line; two full tech pauses fit inside
 our $KTP_LATE_HEADSHOT_WINDOW = 30;        # seconds after a boundary that a late frag_context can still refresh headshots
 our $KTP_UNAGGREGATED_CHECK_INTERVAL = 300; # seconds between scans for matches that never aggregated
 our $KTP_UNAGGREGATED_LOOKBACK = 86400;    # seconds back that scan reaches
@@ -2284,7 +2285,12 @@ if ($g_global_chat == 1) {
 # Matches already reported as never aggregated, so each is reported once.
 %g_ktpUnaggregatedReported = ();
 $g_ktp_unaggregated_count = 0;
-$g_ktp_lastunaggregated = 0;
+# Deferred one interval, so servers rebuild their contexts before the first scan.
+$g_ktp_lastunaggregated = time();
+# The last expired context per server, revived if its match is named again.
+%g_ktpExpiredContext = ();
+# The first scan after a start finds what the previous process already reported.
+$g_ktpUnaggregatedSeeded = 0;
 
 # KTP: Successful producer-time interval proofs are reusable. Damage is
 # high-volume, so keep one bounded proof per exact server/match/half. Closed
@@ -2308,6 +2314,7 @@ $g_ktp_lastunaggregated = 0;
 $g_sql_error_count = 0;
 $g_sql_retry_count = 0;
 $g_ktp_lasthealth  = 0;
+$g_ktp_last_health_line = "";
 
 # KTP: the newest line seen per sequenced stream and server/match/half, for
 # spotting a producer that restarted inside the half (its rows then collide
@@ -5151,25 +5158,27 @@ EOT
 			ktpReportUnaggregatedMatches();
 		}
 
-		# Write-path health, every 5 minutes and only when there is something to
-		# say. A counter nobody reads is the same as no counter, and these three
-		# are the ones that were silent through the LAN.
+		# Write-path health, checked every 5 minutes and printed only when a
+		# counter moved: the counters never fall, so printing while non-zero
+		# would repeat one old failure for the life of the process.
 		if ($g_ktp_lasthealth + 300 < $ev_daemontime)
 		{
 			$g_ktp_lasthealth = $ev_daemontime;
 			my $unresolved = scalar(keys %g_ktpUnresolvedActions);
 			my $restarts = 0;
 			$restarts += $_ for (values %g_ktpSequenceRestarts);
-			if ($g_sql_error_count || $g_sql_retry_count || $unresolved ||
-				$g_ktp_unaggregated_count || $restarts)
+			my $health = "sql_failed=$g_sql_error_count sql_retried=$g_sql_retry_count " .
+				"unresolved_actions=$unresolved " .
+				"unaggregated_matches=$g_ktp_unaggregated_count " .
+				"damage_seq_restarts=".($g_ktpSequenceRestarts{damage} || 0)." " .
+				"shot_seq_restarts=".($g_ktpSequenceRestarts{shot} || 0)." " .
+				"shot_miss_seq_restarts=".($g_ktpSequenceRestarts{shot_miss} || 0);
+			if (($g_sql_error_count || $g_sql_retry_count || $unresolved ||
+				$g_ktp_unaggregated_count || $restarts) &&
+				$health ne $g_ktp_last_health_line)
 			{
-				&printEvent("KTP_HEALTH",
-					"sql_failed=$g_sql_error_count sql_retried=$g_sql_retry_count " .
-					"unresolved_actions=$unresolved " .
-					"unaggregated_matches=$g_ktp_unaggregated_count " .
-					"damage_seq_restarts=".($g_ktpSequenceRestarts{damage} || 0)." " .
-					"shot_seq_restarts=".($g_ktpSequenceRestarts{shot} || 0)." " .
-					"shot_miss_seq_restarts=".($g_ktpSequenceRestarts{shot_miss} || 0), 1);
+				$g_ktp_last_health_line = $health;
+				&printEvent("KTP_HEALTH", $health, 1);
 			}
 		}
 
@@ -8789,18 +8798,30 @@ sub ktpTouchMatchContext
 {
 	my ($line, $now) = @_;
 	my $ctx = $g_ktpMatchContext{$s_addr};
-	if (defined($ctx)) {
-		$ctx->{last_seen_at} = $now
-			if (index($line, '(matchid "'.$ctx->{match_id}.'")') >= 0);
-		return;
+	if (!defined($ctx)) {
+		my $expired = $g_ktpExpiredContext{$s_addr};
+		if (defined($expired)) {
+			if ($line =~ /KTP_(?:MATCH_START|MATCH_END|HALF_END)\s/) {
+				delete $g_ktpExpiredContext{$s_addr};
+			} elsif (index($line, '(matchid "'.$expired->{match_id}.'")') >= 0) {
+				ktpReviveExpiredContext($now);
+				return;
+			}
+		}
+		return if ($g_stdin || $g_ktpContextRebuildDone{$s_addr});
+		# A boundary line sets or clears the context itself.
+		if ($line =~ /KTP_(?:MATCH_START|MATCH_END|HALF_END)\s/) {
+			$g_ktpContextRebuildDone{$s_addr} = 1;
+			return;
+		}
+		ktpRebuildMatchContext($now);
+		$ctx = $g_ktpMatchContext{$s_addr};
+		return if (!defined($ctx));
 	}
-	return if ($g_stdin || $g_ktpContextRebuildDone{$s_addr});
-	# A boundary line sets or clears the context itself.
-	if ($line =~ /KTP_(?:MATCH_START|MATCH_END|HALF_END)\s/) {
-		$g_ktpContextRebuildDone{$s_addr} = 1;
-		return;
+	if (index($line, '(matchid "'.$ctx->{match_id}.'")') >= 0) {
+		$ctx->{last_seen_at} = $now;
+		delete $ctx->{rebuilt_unconfirmed};
 	}
-	ktpRebuildMatchContext($now);
 }
 
 sub ktpExpireIdleMatchContexts
@@ -8813,13 +8834,66 @@ sub ktpExpireIdleMatchContexts
 			next;
 		}
 		my $idle = $now - $ctx->{last_seen_at};
-		next if ($idle <= $KTP_CONTEXT_MAX_IDLE);
-		&printAlarm("KTP_CONTEXT_EXPIRED", "server $addr: match ".$ctx->{match_id}
-			." half ".($ctx->{half_num} || 0)." went ${idle}s with no line naming it, so "
-			."its KTP_MATCH_END/KTP_HALF_END never arrived. Context dropped; play on this "
-			."server is untagged until the next KTP_MATCH_START.");
+		my $unconfirmed = $ctx->{rebuilt_unconfirmed} ? 1 : 0;
+		next if ($idle <= ($unconfirmed ? $KTP_REBUILT_CONTEXT_DEADLINE : $KTP_CONTEXT_MAX_IDLE));
+		my $mid = $ctx->{match_id};
+		my $half = int($ctx->{half_num} || 0);
+		&printAlarm("KTP_CONTEXT_EXPIRED", "server $addr: match $mid half $half "
+			.($unconfirmed
+				? "was rebuilt after a restart and no line named it in ${idle}s"
+				: "went ${idle}s with no line naming it")
+			.", so its KTP_MATCH_END/KTP_HALF_END never arrived. Context dropped and its "
+			."open ktp_matches interval closed as 'expired'; play on this server is untagged "
+			."until the next KTP_MATCH_START.");
 		delete $g_ktpMatchContext{$addr};
+		ktpCloseExpiredInterval($addr, $mid, $half, $ctx->{last_seen_at});
+		$g_ktpExpiredContext{$addr} = { %$ctx };
+		next if (grep { ($_->{match_id} // "") eq $mid } values %g_ktpMatchContext);
+		# A failed write keeps the scores for the shutdown flush to retry.
+		delete $g_ktpScoreAccum{$mid} if (ktpPersistMatchScores($mid) >= 0);
 	}
+}
+
+# A line naming an expired match means the expiry was wrong (a long pause, a
+# log outage): reopen the half so its later lines still prove into it.
+sub ktpReviveExpiredContext
+{
+	my ($now) = @_;
+	my $exp = delete $g_ktpExpiredContext{$s_addr};
+	my $server = $g_servers{$s_addr};
+	my $half = int($exp->{half_num} || 0);
+	if (defined($server) && defined($server->{'id'}) && $server->{'id'} =~ /^\d+$/ && $half >= 1) {
+		&execNonQuery("UPDATE ktp_matches SET end_time = NULL, end_status = NULL
+			WHERE match_id = '".quoteSQL($exp->{match_id})."'
+			AND server_id = ".int($server->{'id'})."
+			AND half = $half
+			AND end_status = 'expired'");
+	}
+	my %ctx = %$exp;
+	delete $ctx{rebuilt_unconfirmed};
+	$ctx{last_seen_at} = $now;
+	$g_ktpMatchContext{$s_addr} = \%ctx;
+	&printAlarm("KTP_CONTEXT_EXPIRED", "server $s_addr: match ".$exp->{match_id}." half $half "
+		."was named again after its context expired. Context and ktp_matches interval reopened; "
+		."its earlier expiry alarm was wrong.");
+}
+
+# A lost end otherwise leaves the half open for good, and an open interval
+# still proves later lines carrying that id into the dead match.
+sub ktpCloseExpiredInterval
+{
+	my ($addr, $matchid, $half, $last_seen_at) = @_;
+	my $server = $g_servers{$addr};
+	return 0 if (!defined($server) || !defined($server->{'id'}) ||
+		$server->{'id'} !~ /^\d+$/ || $half < 1);
+	my $where = "WHERE match_id = '".quoteSQL($matchid)."'
+		AND server_id = ".int($server->{'id'})."
+		AND half = ".int($half)."
+		AND end_time IS NULL";
+	# Its own statement and first, so a database without the column still closes the interval.
+	&execNonQuery("UPDATE ktp_matches SET end_status = 'expired' $where AND end_status IS NULL");
+	return &execNonQuery("UPDATE ktp_matches SET end_time = "
+		.&ktpBoundaryEndSql("FROM_UNIXTIME(".int($last_seen_at).")")." $where");
 }
 
 # After a daemon restart the open half is still in ktp_matches. Trust it only
@@ -8880,7 +8954,8 @@ sub ktpRebuildMatchContext
 		round_live => 1,
 		players_tracked => {},
 		last_seen_at => $now,
-		rebuilt => 1
+		rebuilt => 1,
+		rebuilt_unconfirmed => 1
 	};
 	&printEvent("KTP", "Match context rebuilt from ktp_matches: ".$row->{match_id}
 		." half ".int($row->{half})." on $map", 1);
@@ -8893,6 +8968,7 @@ sub ktpReportUnaggregatedMatches
 	my $result = &doQuery("
 		SELECT m.match_id, COUNT(*) AS halves, SUM(m.end_time IS NULL) AS open_halves,
 		       MAX(m.end_status) AS end_status,
+		       (SELECT COUNT(*) FROM ktp_match_players mp WHERE mp.match_id = m.match_id) AS roster,
 		       TIMESTAMPDIFF(SECOND, MAX(COALESCE(m.end_time, m.start_time)), NOW()) AS idle
 		FROM ktp_matches m
 		LEFT JOIN ktp_match_stats s ON s.match_id = m.match_id AND s.half = 0
@@ -8904,20 +8980,41 @@ sub ktpReportUnaggregatedMatches
 	");
 	return -1 if (!$result);
 	my %live = map { ($_->{match_id} // "") => 1 } values %g_ktpMatchContext;
+	my $seeding = !$g_ktpUnaggregatedSeeded;
+	$g_ktpUnaggregatedSeeded = 1;
+	my @backlog = ();
 	my $reported = 0;
 	while (my $row = $result->fetchrow_hashref()) {
 		my $mid = $row->{match_id};
 		next if (!defined($mid) || $live{$mid} || $g_ktpUnaggregatedReported{$mid});
+		my $status = $row->{end_status};
+		my $end_lost = (!defined($status) || $status eq "expired");
+		# An end that arrived for a match with no enemy frag has nothing to aggregate.
+		next if (!$end_lost && !int($row->{roster} || 0));
 		$g_ktpUnaggregatedReported{$mid} = 1;
+		if ($seeding) {
+			push @backlog, $mid;
+			next;
+		}
 		$g_ktp_unaggregated_count++;
 		$reported++;
 		&printAlarm("KTP_MATCH_UNAGGREGATED", "match $mid has no totals row in ktp_match_stats: "
 			.int($row->{halves} || 0)." half row(s), ".int($row->{open_halves} || 0)." still open, end_status "
-			.(defined($row->{end_status}) ? $row->{end_status} : "none")
-			.", idle ".int($row->{idle} || 0)."s. Its KTP_MATCH_END never arrived, or the match "
-			."had no enemy frag to aggregate.");
+			.(defined($status) ? $status : "none").", ".int($row->{roster} || 0)." rostered player(s)"
+			.", idle ".int($row->{idle} || 0)."s. "
+			.($end_lost
+				? "Its KTP_MATCH_END never arrived."
+				: "Its KTP_MATCH_END arrived but the aggregation did not land."));
 	}
 	$result->finish();
+	# Whatever the previous process already reported is summarised once, not re-alarmed per match.
+	if (@backlog) {
+		my $shown = join(", ", @backlog[0 .. ($#backlog < 9 ? $#backlog : 9)]);
+		&printAlarm("KTP_MATCH_UNAGGREGATED", scalar(@backlog)." match(es) from the last "
+			.int($KTP_UNAGGREGATED_LOOKBACK / 3600)."h already lacked totals when this process "
+			."started: $shown".(scalar(@backlog) > 10 ? ", ..." : "")
+			.". Not counted again on the health line.");
+	}
 	return $reported;
 }
 # END KTP MATCH CONTEXT LIFETIME
