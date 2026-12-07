@@ -84,6 +84,8 @@ jobs:
         run: perl scripts/selftest-producer-sequence-restart.pl
       - name: Startup names every written column the database lacks, and never stops the daemon
         run: perl scripts/selftest-schema-columns.pl
+      - name: KTPScoreTracker lines reach their own branches, and a capout recovery is stored
+        run: perl scripts/selftest-scoretracker-events.pl
 
   migration-022-mysql:
     name: Migration 022 on production-parity MySQL
