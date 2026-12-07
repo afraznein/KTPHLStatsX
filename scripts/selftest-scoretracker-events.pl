@@ -213,6 +213,13 @@ is($row->{old_score}, "NULL", "a malformed score is NULL, not 0");
 is($row->{new_score}, "NULL", "an empty score is NULL");
 is($row->{elapsed}, "NULL", "a negative elapsed is NULL");
 is($row->{cps}, 5, "control: the well-formed field beside them is kept");
+($row) = run_handler("awarded",
+    props_of(qq{KTP_CAPOUT_RECOVERY (team "Allies") (bonus "60") (cps "300") (matchid "$MID")}), ctx => $live);
+is($row->{cps}, "NULL", "a control-point count outside TINYINT UNSIGNED is NULL, not a failed INSERT");
+($row, $status) = run_handler("awarded",
+    props_of(qq{KTP_CAPOUT_RECOVERY (team "Allies") (bonus "60") (matchid "} . ("M" x 65) . qq{")}), ctx => $live);
+ok(!$row && @sql == 0, "a match id longer than the column writes nothing");
+like($status, qr/^Capout recovery dropped: matchid longer than 64/, "and says why");
 
 ($row, $status) = run_handler("awarded", props_of($LINE{recovery}), ctx => $live, exec_rv => undef);
 like($status, qr/^Capout recovery SQL failed$/, "a failed write says so instead of reporting success");

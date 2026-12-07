@@ -8718,6 +8718,7 @@ sub doEvent_KTPCapoutRecovery
 	my $team = $p->{team} // "";
 	my $bonus = $p->{bonus} // "";
 	return "Capout recovery dropped: missing matchid" if ($matchid eq "");
+	return "Capout recovery dropped: matchid longer than 64" if (length($matchid) > 64);
 	return "Capout recovery dropped: team '$team' is not Allies or Axis"
 		if ($team !~ /^(?:Allies|Axis)\z/);
 	return "Capout recovery dropped: bonus '$bonus' is not a positive integer"
@@ -8745,6 +8746,8 @@ sub doEvent_KTPCapoutRecovery
 	}
 
 	my $int_or_null = sub { my ($v) = @_; (defined($v) && $v =~ /^-?\d{1,9}\z/) ? int($v) : "NULL" };
+	my $cps = $int_or_null->($p->{cps});
+	$cps = "NULL" if ($cps ne "NULL" && ($cps < 0 || $cps > 255));
 	my $elapsed = ktpNumOrNull($p->{elapsed});
 	$elapsed = "NULL" if ($elapsed ne "NULL" && ($elapsed < 0 || $elapsed >= 100000));
 	my $map = $g_servers{$s_addr}->{map} // "";
@@ -8758,7 +8761,7 @@ sub doEvent_KTPCapoutRecovery
 			(".int($server_id).", '".quoteSQL($matchid)."', $half_sql, $source_sql,
 			 '$outcome', '$team', ".int($bonus).",
 			 ".$int_or_null->($p->{old_score}).", ".$int_or_null->($p->{new_score}).",
-			 ".$int_or_null->($p->{cps}).", $elapsed, $map_sql, NOW())
+			 $cps, $elapsed, $map_sql, NOW())
 	");
 	return "Capout recovery SQL failed" if (!defined($rv));
 	return "Capout recovery $outcome: match=$matchid half=".($half_sql eq "NULL" ? "?" : $half_sql)
