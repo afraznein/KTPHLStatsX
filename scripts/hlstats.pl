@@ -3725,6 +3725,16 @@ while ($loop = &getLine()) {
 					);
 				}
 			}
+		} elsif ($s_output =~ /^"(.+?(?:<.+?>)*?)" triggered "(ktp_cap_score|ktp_cap_summary)"(.*)$/) {
+			# KTPScoreTracker's per-player lines. ktp_score_events already holds every
+			# capper's points, and the summary is their sum. As generic actions they
+			# raise an unresolved-action alarm, and the summary lists players who may
+			# have left, so it must not reach getPlayerInfo.
+			$ev_obj_a = $2;
+			%ev_properties = &getProperties($3);
+			$ev_type = 624;  # KTPScoreTracker line consumed, not stored
+			$ev_status = "ScoreTracker $ev_obj_a not stored (ktp_score_events has it): match="
+				.($ev_properties{"matchid"} // "?");
 		} elsif ($s_output =~ /^"(.+?(?:<.+?>)*?)" ([a-zA-Z,_\s]+) "(.+?)"(.*)$/) {
 			# Prototype: "player" verb "obj_a"[properties]
 			# Matches:
@@ -4841,6 +4851,21 @@ while ($loop = &getLine()) {
 			ktpRejectCaptureMarker("duel", \%ev_properties,
 				$ev_properties{"_ktp_correlation_failure"} ? 1 : 0, $ev_status)
 				if (!defined($ev_status) || $ev_status =~ /(?:dropped|failed)/i);
+		} elsif ($s_output =~ /^KTP_CAPOUT_RECOVERY(_FAILED)?\s+(.*)$/) {
+			my $outcome = defined($1) ? "failed" : "awarded";
+			$ev_properties = $2;
+			%ev_properties = &getProperties($ev_properties);
+			$ev_type = 623;  # KTPScoreTracker capout recovery
+			$ev_status = &doEvent_KTPCapoutRecovery($outcome, \%ev_properties);
+		} elsif ($s_output =~ /^KTP_CP_CAPTURED\s+(.*)$/) {
+			# KTPScoreTracker's ownership change. KTP_FLAG_STATE already stores every
+			# change with the producer's clock, so a second copy would only disagree.
+			$ev_properties = $1;
+			%ev_properties = &getProperties($ev_properties);
+			$ev_type = 624;  # KTPScoreTracker line consumed, not stored
+			$ev_status = "ScoreTracker CP capture not stored (ktp_flag_state_events has it): cp="
+				.($ev_properties{"cp"} // "?")." owner=".($ev_properties{"old_owner"} // "?")
+				."->".($ev_properties{"new_owner"} // "?");
 		} elsif ($s_output =~ /^\[MANI_ADMIN_PLUGIN\]\s*(.+)$/) {
 			# Prototype: [MANI_ADMIN_PLUGIN] obj_a
 			# Matches:
@@ -5315,6 +5340,10 @@ sub ktpWrittenSchemaColumns
 			assister_pos_y assister_pos_z victim_pos_x victim_pos_y victim_pos_z
 			game_time event_epoch producer_sequence event_time
 			causal_parent_life_sequence causal_parent_frag_sequence
+		)],
+		ktp_capout_recoveries => [qw(
+			server_id match_id half half_source outcome team bonus old_score
+			new_score cps elapsed map_name event_time
 		)],
 		ktp_capture_health => [qw(
 			server_id match_id half event_type attempted enqueued dropped emitted
@@ -8677,6 +8706,68 @@ sub doEvent_KTPGrenadeThrow
 	return "Grenade throw logged: player=$player_id weapon=$p->{weapon_type}";
 }
 # END KTP WAVE-2 STREAMS
+
+# BEGIN KTP SCORETRACKER
+# The audit trail of a final score KTPScoreTracker changed at timelimit. The line
+# has no half: the live context gives it, else the match's newest half on this
+# server, which means the half end reached us first.
+sub doEvent_KTPCapoutRecovery
+{
+	my ($outcome, $p) = @_;
+	my $matchid = $p->{matchid} // "";
+	my $team = $p->{team} // "";
+	my $bonus = $p->{bonus} // "";
+	return "Capout recovery dropped: missing matchid" if ($matchid eq "");
+	return "Capout recovery dropped: matchid longer than 64" if (length($matchid) > 64);
+	return "Capout recovery dropped: team '$team' is not Allies or Axis"
+		if ($team !~ /^(?:Allies|Axis)\z/);
+	return "Capout recovery dropped: bonus '$bonus' is not a positive integer"
+		if ($bonus !~ /^[1-9]\d{0,8}\z/);
+	my $server_id = $g_servers{$s_addr}->{'id'};
+	return "Capout recovery dropped: server has no id"
+		if (!defined($server_id) || $server_id !~ /^\d+\z/);
+
+	my ($half_sql, $source_sql) = ("NULL", "NULL");
+	my $ctx = $g_ktpMatchContext{$s_addr};
+	if (defined($ctx) && ($ctx->{match_id} // "") eq $matchid && int($ctx->{half_num} || 0) >= 1) {
+		($half_sql, $source_sql) = (int($ctx->{half_num}), "'context'");
+	} else {
+		my $result = &doQuery("
+			SELECT half FROM ktp_matches
+			WHERE match_id = '".quoteSQL($matchid)."' AND server_id = ".int($server_id)."
+			ORDER BY start_time DESC, id DESC LIMIT 1
+		");
+		if ($result) {
+			my ($half) = $result->fetchrow_array;
+			$result->finish;
+			($half_sql, $source_sql) = (int($half), "'interval'")
+				if (defined($half) && $half =~ /^\d+\z/ && $half >= 1);
+		}
+	}
+
+	my $int_or_null = sub { my ($v) = @_; (defined($v) && $v =~ /^-?\d{1,9}\z/) ? int($v) : "NULL" };
+	my $cps = $int_or_null->($p->{cps});
+	$cps = "NULL" if ($cps ne "NULL" && ($cps < 0 || $cps > 255));
+	my $elapsed = ktpNumOrNull($p->{elapsed});
+	$elapsed = "NULL" if ($elapsed ne "NULL" && ($elapsed < 0 || $elapsed >= 100000));
+	my $map = $g_servers{$s_addr}->{map} // "";
+	my $map_sql = ($map ne "") ? "'".quoteSQL($map)."'" : "NULL";
+
+	my $rv = &execNonQuery("
+		INSERT INTO ktp_capout_recoveries
+			(server_id, match_id, half, half_source, outcome, team, bonus,
+			 old_score, new_score, cps, elapsed, map_name, event_time)
+		VALUES
+			(".int($server_id).", '".quoteSQL($matchid)."', $half_sql, $source_sql,
+			 '$outcome', '$team', ".int($bonus).",
+			 ".$int_or_null->($p->{old_score}).", ".$int_or_null->($p->{new_score}).",
+			 $cps, $elapsed, $map_sql, NOW())
+	");
+	return "Capout recovery SQL failed" if (!defined($rv));
+	return "Capout recovery $outcome: match=$matchid half=".($half_sql eq "NULL" ? "?" : $half_sql)
+		." team=$team bonus=$bonus";
+}
+# END KTP SCORETRACKER
 
 # Capture events are proved against [start_time, end_time] on the producer's clock,
 # so a boundary stamped NOW() is late by the ingest backlog and rejects the go-live

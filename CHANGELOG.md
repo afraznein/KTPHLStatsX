@@ -2,6 +2,28 @@
 
 ## [Unreleased]
 
+### Added - KTPScoreTracker's log lines have a handler, and a capout recovery is stored
+
+Needs migration 057 applied first, then a daemon restart with no match live. KTPScoreTracker
+stays disabled on the fleet until one real timelimit half proves plugin and daemon together.
+
+- **`KTP_CAPOUT_RECOVERY` and `KTP_CAPOUT_RECOVERY_FAILED` are stored in
+  `ktp_capout_recoveries`** (migration 057): match, half, team, bonus, the score before and
+  after, the control-point count and the seconds since the last flip. A failed award has no
+  scores and stores them NULL. The line carries no half, so it comes from the live match context
+  (`half_source = 'context'`) or, if the half end already cleared it, from the match's newest
+  `ktp_matches` half on that server (`'interval'`). An `'interval'` row means KTPMatchHandler
+  may have read the half's score before the bonus landed. A line with no match id, a team other
+  than Allies or Axis, or a bonus that is not a positive integer is dropped and reported.
+- **`KTP_CP_CAPTURED`, `ktp_cap_score` and `ktp_cap_summary` are consumed without a row.**
+  `ktp_flag_state_events` and `ktp_score_events` already hold the same facts from stats_logging,
+  with producer clocks. Before, the two player lines fell through to the generic action path,
+  which raises an unresolved-action alarm because no `hlstats_Actions` row exists for them.
+- New selftest `scripts/selftest-scoretracker-events.pl`, run in CI: routes each line through
+  the dispatch chain's own regexes in order, runs the shipped handler on lines in the plugin's
+  exact format, and holds migration 057's columns to the handler's INSERT and the startup
+  schema check.
+
 ### Fixed - an expired match closes its half, a rebuilt context must be confirmed, and the unaggregated alarm fires only on real losses
 
 Needs a daemon restart with no match live. No migration (migration 056's `end_status` must already

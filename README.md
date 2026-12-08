@@ -86,11 +86,13 @@ KTPMatchHandler → dodx_set_match_id() → DODX logs KTP_MATCH_START
 | 620 | `move_census` marker | `doEvent_KTPMove` | Crouch-input and footstep census (`ktp_move_census`), measure-only |
 | 621 | `aim_vis` marker | `doEvent_KTPAimVis` | Aim-vs-transmission census (`ktp_aim_vis`), measure-only |
 | 622 | `shot_miss` marker | `doEvent_KTPShotMiss` | Shots that hit nobody (`ktp_shot_miss_events`), batched |
+| 623 | `KTP_CAPOUT_RECOVERY`, `KTP_CAPOUT_RECOVERY_FAILED` | `doEvent_KTPCapoutRecovery` | KTPScoreTracker's timelimit capout award or failed award (`ktp_capout_recoveries`) |
+| 624 | `KTP_CP_CAPTURED`, `ktp_cap_score`, `ktp_cap_summary` | (inline) | KTPScoreTracker lines consumed without a row: `ktp_flag_state_events` and `ktp_score_events` already hold the same facts |
 
 Types 614 and 615 each name two events, one bare verb and one marker; the
 handler is chosen by the line's shape. Types 605, 606, 608, 611, 620–622 and the
 `team_membership` and `shot` markers arrive on the AMXX triggered/buffered-marker
-path; 607, 610 and 612–619 are bare `KTP_*` verbs. Producer-side buffering can still
+path; 607, 610, 612–619, 623 and `KTP_CP_CAPTURED` are bare `KTP_*` verbs. Producer-side buffering can still
 delay either shape, so producer clocks rather than daemon receipt time are the
 authoritative join. Each writes its own table directly instead of going through
 `recordEvent`'s batching. Type 609 is parsed from the engine's ordinary
@@ -208,6 +210,10 @@ through `recordEvent`:
   `ktp_score_events`, `ktp_player_state_events`, `ktp_duel_stats`,
   `ktp_grenade_throw_events`, `ktp_move_census`, `ktp_aim_vis` — one per
   stream in the event-type table above, created by migrations under `sql/`.
+- `ktp_capout_recoveries` — every final score KTPScoreTracker changed, or failed
+  to change, at timelimit (migration 057). `half_source = 'interval'` means the
+  half end reached the daemon before the recovery line. An audit trail: kept
+  indefinitely, outside the match-type retention job.
 
 **Retention ownership:** migration 022 and the daemon never purge either new
 ledger. Before production rollout, KTPInfrastructure's match-type retention job
