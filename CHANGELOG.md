@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Added - shot rows store `frame_gap`, how late the server frame that ran the shot was (migration 058)
+
+Needs migration 058 applied first, then a daemon restart with no match live: the batched shot
+INSERT names the column, so a daemon ahead of the migration loses every shot row.
+
+- stats_logging 1.40.0 appends `frame_gap` to the shot line: `realtime - oldrealtime` of the
+  frame that ran the shot's command, in microseconds (KTP-ReHLDS `ktp_rewind_frame_v1`). It is
+  stored in `ktp_shot_events.frame_gap` (`MEDIUMINT UNSIGNED`). It rides the rewind record, so it
+  is NULL wherever `rw_flags` is NULL, but it does not need `rw_flags` bit0. The producer's `-1`,
+  a value past the 0-999999 clamp, a non-integer and an absent property (older producers) all
+  store NULL. No `KSC_SCHEMA_CONTRACT` bump.
+- `selftest-shot-hitgroup-rewind.pl` covers the new column and migration 058.
+
 ### Added - KTPScoreTracker's log lines have a handler, and a capout recovery is stored
 
 Needs migration 057 applied first, then a daemon restart with no match live. KTPScoreTracker
