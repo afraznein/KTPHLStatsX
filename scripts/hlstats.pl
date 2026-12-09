@@ -4119,7 +4119,8 @@ while ($loop = &getLine()) {
 								$ev_properties{"rw_flags"},
 								$ev_properties{"rw_depth"},
 								$ev_properties{"rw_want"},
-								$ev_properties{"tgt_shift"}
+								$ev_properties{"tgt_shift"},
+								$ev_properties{"frame_gap"}
 							);
 							ktpRejectCaptureMarker("shot", \%ev_properties, 0, $ev_status)
 								if (!defined($ev_status) || $ev_status =~ /(?:dropped|failed)/i);
@@ -5446,7 +5447,7 @@ sub ktpWrittenSchemaColumns
 			shot_loss cmd_traces trace_frac trace_flags trace_start_off
 			cmd_all_traces net_lerp net_dropped net_backup net_cmds shooter_flags
 			shooter_punch_pitch shooter_punch_yaw shooter_speed shooter_stamina
-			hitgroup rw_flags rw_depth rw_want tgt_shift
+			hitgroup rw_flags rw_depth rw_want tgt_shift frame_gap
 		)],
 		ktp_shot_miss_events => [qw(
 			server_id match_id half player_id weapon_id shot_sequence cmd_traces_any
@@ -7609,7 +7610,7 @@ sub doEvent_KTPShot
 		$net_lerp, $net_dropped, $net_backup, $net_cmds,
 		$shooter_flags, $shooter_punch_pitch, $shooter_punch_yaw,
 		$shooter_speed, $shooter_stamina,
-		$hitgroup, $rw_flags, $rw_depth, $rw_want, $tgt_shift) = @_;
+		$hitgroup, $rw_flags, $rw_depth, $rw_want, $tgt_shift, $frame_gap) = @_;
 
 	return 0 if (!defined($player_id));
 	return "Shot dropped: invalid weapon_id"
@@ -7715,6 +7716,12 @@ sub doEvent_KTPShot
 	# ktp_rewind_shift_v1, or a trace outside the rewind window) is NULL, 0 is real.
 	my $wire_tgt_shift = ($has_target && defined($tgt_shift) && $tgt_shift =~ /^\d+$/
 		&& int($tgt_shift) <= 9999) ? int($tgt_shift) : "NULL";
+	# stats_logging 1.40.0: how late the server frame that ran this cmd was, in us
+	# (realtime - oldrealtime). It rides the rewind record, not lag compensation, so
+	# it needs $has_rw but not bit0. The producer's -1 (an engine without
+	# ktp_rewind_frame_v1) and anything past the 0-999999 clamp are NULL.
+	my $wire_frame_gap = ($has_rw && defined($frame_gap) && $frame_gap =~ /^\d+$/
+		&& int($frame_gap) <= 999999) ? int($frame_gap) : "NULL";
 
 	# The target reaches us as an engine userid and is stored as the durable
 	# player id, so it joins ktp_damage_events.victim_id directly. Resolution
@@ -7763,7 +7770,8 @@ sub doEvent_KTPShot
 		", ".$wire_rw_flags.
 		", ".$wire_rw->($rw_depth).
 		", ".$wire_rw->($rw_want).
-		", ".$wire_tgt_shift.")";
+		", ".$wire_tgt_shift.
+		", ".$wire_frame_gap.")";
 	push(@g_ktpShotQueue, $value);
 	ktpNoteProducerSequence("shot", $producer_matchid, $half, $producer_sequence, $event_epoch)
 		if (ktpHasExplicitProducerContext($producer_matchid));
@@ -7797,7 +7805,7 @@ sub flushShotEvents
 			 net_lerp, net_dropped, net_backup, net_cmds,
 			 shooter_flags, shooter_punch_pitch, shooter_punch_yaw,
 			 shooter_speed, shooter_stamina,
-			 hitgroup, rw_flags, rw_depth, rw_want, tgt_shift)
+			 hitgroup, rw_flags, rw_depth, rw_want, tgt_shift, frame_gap)
 		VALUES
 			";
 	my $tail = "

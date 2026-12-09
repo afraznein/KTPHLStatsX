@@ -153,7 +153,7 @@ my @SHOT_ARGS = qw(weapon_id position yaw pitch prone map game_time event_epoch
     shot_ping shot_loss cmd_traces trace_frac trace_flags trace_start_off
     cmd_all_traces net_lerp net_dropped net_backup net_cmds shooter_flags
     shooter_punch_pitch shooter_punch_yaw shooter_speed shooter_stamina
-    hitgroup rw_flags rw_depth rw_want tgt_shift);
+    hitgroup rw_flags rw_depth rw_want tgt_shift frame_gap);
 my %HIT = (weapon_id => 10, position => '1 2 3', yaw => '45.20', pitch => '-3.10', prone => 0,
     map => 'dod_anzio', game_time => '245.32', event_epoch => 1790000001, matchid => 'KTP-1',
     half => 1, sequence => 7, tgt_userid => 12, tgt_health => 100, tgt_dead => 0, tgt_team => 2,
@@ -239,6 +239,33 @@ my $mig50 = slurp("$DIR/../sql/migrate_050_shot_rewind_shift.sql");
 like($mig50, qr/\A-- ENGINE: mysql /, 'migration 050 declares its engine on line 1');
 like($mig50, qr/TABLE_NAME='ktp_shot_events' AND COLUMN_NAME='tgt_shift'\), 'ADD COLUMN tgt_shift SMALLINT UNSIGNED DEFAULT NULL /,
     '050 adds ktp_shot_events.tgt_shift as SMALLINT UNSIGNED DEFAULT NULL, guarded by information_schema');
+
+# --- stats_logging 1.40.0: frame_gap rides the rewind record ------------------
+($row) = shot_row(%HIT, frame_gap => 667);
+is($row->{frame_gap}, 667, 'a shot stores the frame gap as sent');
+($row) = shot_row(%HIT);
+is($row->{frame_gap}, 'NULL', 'a pre-1.40.0 shot (no frame_gap) stores NULL');
+($row) = shot_row(%HIT, frame_gap => -1);
+is($row->{frame_gap}, 'NULL', 'producer -1 (engine without ktp_rewind_frame_v1) -> NULL');
+($row) = shot_row(%HIT, frame_gap => 0);
+is($row->{frame_gap}, 0, 'gap 0 is a real value, kept');
+($row) = shot_row(%HIT, frame_gap => 999999);
+is($row->{frame_gap}, 999999, 'the 0-999999 clamp ceiling is kept');
+($row) = shot_row(%HIT, frame_gap => 1000000);
+is($row->{frame_gap}, 'NULL', 'frame_gap past the 0-999999 clamp -> NULL');
+($row) = shot_row(%HIT, frame_gap => 'x5');
+is($row->{frame_gap}, 'NULL', 'non-integer frame_gap -> NULL');
+($row) = shot_row(%HIT, rw_flags => 0, rw_depth => -1, rw_want => -1, frame_gap => 2400);
+is($row->{frame_gap}, 2400, 'bit0 clear (not compensated) keeps the frame gap');
+($row) = shot_row(%HIT, rw_flags => -1, rw_depth => -1, rw_want => -1, frame_gap => 2400);
+is($row->{frame_gap}, 'NULL', 'no rewind record -> frame_gap NULL');
+($row) = shot_row(%MISS, rw_flags => 3, rw_depth => 120, rw_want => 120, frame_gap => 3100);
+is($row->{frame_gap}, 3100, 'a miss keeps its frame gap');
+
+my $mig58 = slurp("$DIR/../sql/migrate_058_shot_frame_gap.sql");
+like($mig58, qr/\A-- ENGINE: mysql /, 'migration 058 declares its engine on line 1');
+like($mig58, qr/TABLE_NAME='ktp_shot_events' AND COLUMN_NAME='frame_gap'\), 'ADD COLUMN frame_gap MEDIUMINT UNSIGNED DEFAULT NULL /,
+    '058 adds ktp_shot_events.frame_gap as MEDIUMINT UNSIGNED DEFAULT NULL, guarded by information_schema');
 
 # --- the migration creates exactly what the daemon writes ---------------------
 my $mig = slurp("$DIR/../sql/migrate_041_shot_hitgroup_rewind.sql");
