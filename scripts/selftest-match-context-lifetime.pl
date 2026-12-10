@@ -379,10 +379,15 @@ is(ktpMatchEndStatus('a' x 33), 'unrecognised', 'nor is anything longer than the
 
 # --- 5. a match end: status stored, half-list failure does not fake a total -----
 sub run_match_end {
-    my ($status, $halves) = @_;
+    my ($status, $halves, $elsewhere) = @_;
+    $elsewhere ||= [];
     @sql = (); @persisted = ();
+    my @run = (!defined($halves) || @$halves) ? (defined($halves) ? @$halves : ())
+        : (@$elsewhere ? @$elsewhere : (0));
     @query_results = defined($halves)
-        ? ([map { { half => $_ } } @$halves], map { [{ x => 1 }] } (@$halves ? @$halves : (0)))
+        ? ([map { { half => $_ } } @$halves],
+           (@$halves ? () : ([map { { half => $_ } } @$elsewhere])),
+           map { [{ x => 1 }] } @run)
         : (undef);
     $g_ktpMatchContext{$A} = { match_id => $MID, half_num => 2 };
     return doEvent_KTPMatchEnd($MID, 'dod_anzio', $status);
@@ -424,7 +429,15 @@ like(join("
 reset_state();
 run_match_end(undef, []);
 is(scalar(grep { /INSERT INTO ktp_match_stats/ } @sql), 1,
-    'control: a readable but empty half list keeps the old half-0 path');
+    'control: a match with no half rows on any server keeps the old half-0 path');
+
+reset_state();
+run_match_end('cancelled', [], [1]);
+is(scalar(grep { /'\Q$MID\E', p\.playerId, 0,/ } @sql), 0,
+    'a match moved off this server never aggregates half 0 over its total');
+is(scalar(grep { /'\Q$MID\E', p\.playerId, 1,/ } @sql), 1, 'it re-aggregates the half played elsewhere');
+like(join("\n", @queries), qr/SELECT DISTINCT half FROM ktp_matches\s+WHERE match_id = '\Q$MID\E'\s+ORDER/,
+    'found by a half list that is not filtered to this server');
 
 # --- 6. unaggregated matches are reported once each ------------------------------
 reset_state();
