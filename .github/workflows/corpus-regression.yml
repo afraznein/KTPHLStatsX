@@ -248,7 +248,7 @@ jobs:
     # "false" skips it, and then corpus-not-needed reports the required context.
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.relevant != 'false' }}
-    uses: afraznein/KTPInfrastructure/.github/workflows/lane-b-stats-e2e.yml@457a02cf5627e3105d46160e068581d6c4fc0965
+    uses: afraznein/KTPInfrastructure/.github/workflows/lane-b-stats-e2e.yml@a90785ee3fba56c9166eae85a3689a9331756b62
     with:
       lane: corpus
       # infrastructure_ref/amxx_ref are literals: they select which commit gets
