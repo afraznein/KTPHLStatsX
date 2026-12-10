@@ -177,6 +177,7 @@ jobs:
       pull-requests: read
     outputs:
       relevant: ${{ steps.classify.outputs.relevant }}
+      stand_in_name: ${{ steps.classify.outputs.stand_in_name }}
     steps:
       - name: Classify the pull request's changed paths
         id: classify
@@ -186,6 +187,7 @@ jobs:
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REQUIRED_CONTEXT: corpus-regression / Lane B (corpus, main, run 1)
         run: |
           set -uo pipefail
           # stdin: one path per line. "false" only when there is at least one path
@@ -218,6 +220,9 @@ jobs:
           fi
           echo "relevant=$relevant"
           echo "relevant=$relevant" >> "$GITHUB_OUTPUT"
+          # The stand-in job takes the required context's name only when it will run.
+          if [ "$relevant" = false ]; then stand_in="$REQUIRED_CONTEXT"; else stand_in='corpus lane stand-in (not taken)'; fi
+          echo "stand_in_name=$stand_in" >> "$GITHUB_OUTPUT"
 
   # A skipped `uses:` job reports nothing under the inner job's name, so this reports
   # the required context instead. It carries that name only when it runs, so the lane
@@ -225,7 +230,7 @@ jobs:
   corpus-not-needed:
     needs: changes
     if: ${{ needs.changes.outputs.relevant == 'false' }}
-    name: ${{ needs.changes.outputs.relevant == 'false' && 'corpus-regression / Lane B (corpus, main, run 1)' || 'corpus lane short-circuit (not taken)' }}
+    name: ${{ needs.changes.outputs.stand_in_name }}
     runs-on: ubuntu-latest
     steps:
       - run: echo "Only Markdown changed; the corpus lane reads none, so it was not run."
