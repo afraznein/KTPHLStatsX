@@ -9443,7 +9443,26 @@ sub doEvent_KTPMatchEnd
 		ktpPersistMatchScores($matchid);
 		@halves = ();
 	}
-	@halves = (0) if ($result && scalar(@halves) == 0);
+	# A match moved here between halves has its halves on another server. Half 0
+	# would overwrite that match's total, so aggregate its real halves instead.
+	if ($result && scalar(@halves) == 0) {
+		my $any_server = &doQuery("
+			SELECT DISTINCT half FROM ktp_matches
+			WHERE match_id = '$q_matchid'
+			ORDER BY half
+		");
+		if ($any_server) {
+			while (my $row = $any_server->fetchrow_hashref()) {
+				push @halves, $row->{half};
+			}
+			$any_server->finish();
+			@halves = (0) if (scalar(@halves) == 0);
+		} else {
+			&printEvent("SQL_ERROR", "doEvent_KTPMatchEnd: half list for $matchid on other servers "
+				."could not be read; aggregation skipped", 1);
+			ktpPersistMatchScores($matchid);
+		}
+	}
 
 	&printEvent("KTP_DEBUG", "doEvent_KTPMatchEnd: match=$matchid halves=[@halves]", 1);
 

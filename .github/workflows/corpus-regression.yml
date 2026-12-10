@@ -75,6 +75,8 @@ jobs:
         run: perl scripts/selftest-wave2-streams.pl
       - name: A match context ends and is rebuilt only on evidence, and every end is recorded
         run: perl scripts/selftest-match-context-lifetime.pl
+      - name: A match moved to another server between halves keeps both halves and one total
+        run: perl scripts/selftest-relocated-match.pl
       # The database half of this file runs in the MySQL job below.
       - name: The match-context SQL is lifted whole from the shipped subs
         run: python3 scripts/selftest-match-context-sql.py

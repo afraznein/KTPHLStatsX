@@ -737,6 +737,18 @@ trusting any aggregate. An odd row count is itself a finding — it means a half
 ⚠️ Related and easy to conflate: `match_type = 4` (`.ktpOT`) has **zero** rows to date, so a cohort
 described as ".ktp and .ktpOT" is entirely `.ktp`. See `Filtering ktp_matches.match_type` below.
 
+## A match's halves can sit on DIFFERENT servers -- `server_id` is per half, not per match
+
+A pickup moved between halves keeps its match id: half 1 carries server A's `server_id`, half 2 server
+B's, and `end_status` can differ between them (`relocated` on A's row). Never key a match on
+`(match_id, server_id)` or assume one server per match.
+
+`doEvent_KTPMatchEnd` reads this server's halves first. When it has none, it aggregates the match's
+halves from every server; only a match with no half rows anywhere falls back to `half = 0`. That
+fallback used to fire for a bare `KTP_MATCH_END` on the second server and overwrite the total.
+The two `UPDATE ktp_matches` statements after it stay filtered to this server on purpose.
+Covered by `scripts/selftest-relocated-match.pl`.
+
 ## `ktp_match_reports` is NOT one row per match — "rows below the current schema" counts HISTORY, not backlog
 
 *(2026-10-24, re-derived 2026-11-07.)* The table keeps roughly one row per match per schema
