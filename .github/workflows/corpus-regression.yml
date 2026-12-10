@@ -9,6 +9,11 @@ permissions:
   contents: read
   packages: read
 
+# A newer push to the same pull request supersedes the run in flight.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   capture-contract-selftests:
     runs-on: ubuntu-latest
@@ -89,8 +94,11 @@ jobs:
       - name: KTPScoreTracker lines reach their own branches, and a capout recovery is stored
         run: perl scripts/selftest-scoretracker-events.pl
 
+  # Not a required context and reads no Markdown, so a plain skip is enough here.
   migration-022-mysql:
     name: Migration 022 on production-parity MySQL
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.relevant != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -159,6 +167,74 @@ jobs:
       - name: Every ref but daemon_ref is a literal on the harness lineage
         run: python3 scripts/check-lane-refs.py
 
+  # The lane replays committed logs through the daemon and reads no Markdown from
+  # any repository, so a pull request that changes only *.md cannot move its result.
+  # Anything this job cannot establish counts as relevant and the lane runs.
+  changes:
+    name: path relevance
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      relevant: ${{ steps.classify.outputs.relevant }}
+      stand_in_name: ${{ steps.classify.outputs.stand_in_name }}
+    steps:
+      - name: Classify the pull request's changed paths
+        id: classify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REQUIRED_CONTEXT: corpus-regression / Lane B (corpus, main, run 1)
+        run: |
+          set -uo pipefail
+          # stdin: one path per line. "false" only when there is at least one path
+          # and every one ends in .md.
+          classify() {
+            awk 'NF { n++; if ($0 !~ /\.md$/) other++ } END { print (n > 0 && other == 0) ? "false" : "true" }'
+          }
+          # Controls first: a classifier that only ever answers one way proves nothing.
+          test "$(printf 'README.md\ndocs/a.md\n' | classify)" = false || { echo "::error::classifier control failed (all Markdown)"; exit 1; }
+          test "$(printf 'README.md\nsrc/a.cpp\n' | classify)" = true || { echo "::error::classifier control failed (mixed)"; exit 1; }
+          test "$(printf 'notes.md.sh\n' | classify)" = true || { echo "::error::classifier control failed (suffix)"; exit 1; }
+          test "$(printf '' | classify)" = true || { echo "::error::classifier control failed (empty)"; exit 1; }
+
+          relevant=true
+          if [ "$EVENT" = pull_request ]; then
+            # Both names of a rename are listed, so moving code to a .md name still counts.
+            if meta="$(gh api "repos/$REPO/pulls/$PR" --jq '[.head.sha, (.changed_files | tostring)] | join(" ")')" \
+               && names="$(gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[].filename')" \
+               && paths="$(gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[] | .filename, (.previous_filename // empty)')"; then
+              listed="$(printf '%s\n' "$names" | awk 'NF' | wc -l | tr -d ' ')"
+              # The list must be whole and must describe the commit this run is for.
+              if [ "$meta" = "$HEAD_SHA $listed" ]; then
+                relevant="$(printf '%s\n' "$paths" | classify)"
+              else
+                echo "changed-file list is not for this commit or is incomplete ($meta vs $HEAD_SHA $listed)"
+              fi
+            else
+              echo "could not read the changed-file list"
+            fi
+          fi
+          echo "relevant=$relevant"
+          echo "relevant=$relevant" >> "$GITHUB_OUTPUT"
+          # The stand-in job takes the required context's name only when it will run.
+          if [ "$relevant" = false ]; then stand_in="$REQUIRED_CONTEXT"; else stand_in='corpus lane stand-in (not taken)'; fi
+          echo "stand_in_name=$stand_in" >> "$GITHUB_OUTPUT"
+
+  # A skipped `uses:` job reports nothing under the inner job's name, so this reports
+  # the required context instead. It carries that name only when it runs, so the lane
+  # and this job can never both report under it.
+  corpus-not-needed:
+    needs: changes
+    if: ${{ needs.changes.outputs.relevant == 'false' }}
+    name: ${{ needs.changes.outputs.stand_in_name }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Only Markdown changed; the corpus lane reads none, so it was not run."
+
   corpus-regression:
     # Pinned to a commit sha, not a branch name -- a literal branch name still
     # moves. The reusable workflow's inner job is named `Lane B (${{ inputs.lane
@@ -168,6 +244,10 @@ jobs:
     # never report again, with no failing check to point at. Pinning the sha
     # freezes which version of the orchestration CODE runs until the pin is
     # moved on purpose (KTPInfrastructure#201).
+    # `!cancelled()` so a failed `changes` job still runs the lane; only an explicit
+    # "false" skips it, and then corpus-not-needed reports the required context.
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.relevant != 'false' }}
     uses: afraznein/KTPInfrastructure/.github/workflows/lane-b-stats-e2e.yml@457a02cf5627e3105d46160e068581d6c4fc0965
     with:
       lane: corpus
