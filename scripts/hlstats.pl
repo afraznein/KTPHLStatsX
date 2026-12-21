@@ -1599,6 +1599,7 @@ sub flushAll
 		# were already counted as daemon_received/accepted, so the loss would
 		# surface later as an unexplained health mismatch rather than as an
 		# error. Drain them first, before anything else can exit.
+		ktpRetryPendingFragMarkers(time() + $KTP_FRAG_RECOVERY_DELAY);
 		flushShotEvents();
 		flushShotMissEvents();
 		flushPositionEvents();
@@ -2940,10 +2941,14 @@ while ($loop = &getLine()) {
 				my $victimUniqueId = $victiminfo->{"uniqueid"};
 				my $victim         = lookupPlayer($s_addr, $victimId, $victimUniqueId);
 
-				my $ktp_rebuilt = ($killer && $victim)
+				my ($ktp_rebuilt, $ktp_conflict) = ($killer && $victim)
 					? ktpConsumeRecoveredFrag($g_servers{$s_addr}->{'id'}, $killer->{playerid},
 						$victim->{playerid}, $ev_remotetime, time())
-					: undef;
+					: (undef, undef);
+				ktpNoteDeath($g_servers{$s_addr}->{'id'}, $victim->{playerid}, $ev_remotetime)
+					if ($victim && !$ktp_rebuilt);
+				&printEvent("KTP_FRAG_RECOVERY_CONFLICT", "frag_context: kill line names killer=".$killer->{playerid}." for victim=".$victim->{playerid}." whose death at event_epoch=".$ktp_conflict->{epoch}." was rebuilt from a marker naming killer=".$ktp_conflict->{killer}."; both kills are now stored", 1, 1)
+					if ($ktp_conflict);
 				if ($ktp_rebuilt) {
 					$ev_status = "Kill already stored from its frag_context marker: ".$killerUniqueId." -> ".$victimUniqueId." with ".$ev_obj_b;
 					&printEvent("KTP_FRAG_RECOVERED", "frag_context: late kill line not counted again, its kill was rebuilt from the marker: killer=".$killer->{playerid}." victim=".$victim->{playerid}." weapon=$ev_obj_b event_epoch=".$ktp_rebuilt->{epoch}, 1, 1);
@@ -3484,6 +3489,9 @@ while ($loop = &getLine()) {
 				$ev_type = 4;
 				
 				if ($playerinfo) {
+					my $ktp_suicide = lookupPlayer($s_addr, $playerinfo->{"userid"}, $playerinfo->{"uniqueid"});
+					ktpNoteDeath($g_servers{$s_addr}->{'id'}, $ktp_suicide->{playerid}, $ev_remotetime)
+						if ($ktp_suicide);
 					$ev_status = &doEvent_Suicide(
 						$playerinfo->{"userid"},
 						$playerinfo->{"uniqueid"},
@@ -3569,6 +3577,9 @@ while ($loop = &getLine()) {
 				$ev_type = 4;
 				
 				if ($playerinfo) {
+					my $ktp_suicide = lookupPlayer($s_addr, $playerinfo->{"userid"}, $playerinfo->{"uniqueid"});
+					ktpNoteDeath($g_servers{$s_addr}->{'id'}, $ktp_suicide->{playerid}, $ev_remotetime)
+						if ($ktp_suicide);
 					$ev_status = &doEvent_Suicide(
 						$playerinfo->{"userid"},
 						$playerinfo->{"uniqueid"},
@@ -6077,6 +6088,9 @@ our @g_ktpPendingFragMarkers;
 our %g_ktpRecoveredFrags;      # serverId -> [ { killer, victim, epoch, expires } ]
 our %g_ktpRecoveredFragKeys;   # serverId/match/half/sequence -> 1
 our %g_ktpRoundMarks;          # addr/match/half -> [ { at, live } ] in host-clock order
+our %g_ktpRecentDeaths;        # serverId -> victim playerId -> [ logged second ]
+our %g_ktpRecentDeathsSwept;   # serverId -> newest second swept against
+our %g_ktpEndedMatches;        # match id -> 1 once KTP_MATCH_END has run for it
 
 sub ktpFragContextResult
 {
@@ -6121,7 +6135,12 @@ sub ktpRetryPendingFragMarkers
 	@g_ktpPendingFragMarkers = @keep;
 	foreach my $pending (@due) {
 		local $s_addr = $pending->{addr};
-		next if (!defined($g_servers{$s_addr}));
+		if (!defined($g_servers{$s_addr})) {
+			ktpRejectCaptureMarker("frag", $pending->{properties}, 1,
+				"frag_context: no matching frag row in the window");
+			&printEvent("KTP_NO_ROW_MATCHED", "frag_context: held marker dropped, its server is gone", 1, 1);
+			next;
+		}
 		ktpApplyFragContextMarker($pending->{actor_identity}, $pending->{victim_identity},
 			$pending->{actor_id}, $pending->{victim_id}, $pending->{weapon},
 			$pending->{properties}, "retry");
@@ -6155,6 +6174,50 @@ sub ktpRoundLiveAt
 	return $live;
 }
 
+# Every death a line reported, whoever it credits: DODX and the engine can name
+# different killers for one death, so the victim alone decides it already died.
+sub ktpNoteDeath
+{
+	my ($server_id, $victim_id, $logged_at) = @_;
+	return if (!$server_id || !$victim_id || !defined($logged_at) || $logged_at !~ /^\d+$/);
+	my $by_victim = ($g_ktpRecentDeaths{$server_id} ||= {});
+	if (($g_ktpRecentDeathsSwept{$server_id} || 0) < $logged_at - 60) {
+		foreach my $victim (keys %{$by_victim}) {
+			@{$by_victim->{$victim}} = grep { $_ >= $logged_at - 60 } @{$by_victim->{$victim}};
+			delete $by_victim->{$victim} if (!@{$by_victim->{$victim}});
+		}
+		$g_ktpRecentDeathsSwept{$server_id} = $logged_at;
+	}
+	push @{$by_victim->{int($victim_id)}}, int($logged_at);
+}
+
+sub ktpVictimDiedNear
+{
+	my ($server_id, $victim_id, $epoch) = @_;
+	foreach my $at (@{($g_ktpRecentDeaths{$server_id} || {})->{int($victim_id)} || []}) {
+		return 1 if (abs($at - $epoch) <= $KTP_FRAG_RECOVERY_LINE_SLACK);
+	}
+	return 0;
+}
+
+# A match whose end already ran has been aggregated; a kill tagged into it now
+# would never reach its totals, so it lands untagged like a late kill line would.
+sub ktpMatchHasEnded
+{
+	my ($matchid) = @_;
+	return 1 if ($g_ktpEndedMatches{$matchid});
+	my $totals = &doQuery("
+		SELECT match_id FROM ktp_match_stats
+		WHERE match_id = '".quoteSQL($matchid)."'
+		AND half = 0
+		LIMIT 1
+	");
+	return 1 if (!$totals);
+	my ($found) = $totals->fetchrow_array();
+	$totals->finish();
+	return defined($found) ? 1 : 0;
+}
+
 # Returns "" once the kill is stored, else why it was not.
 sub ktpRecoverLostFrag
 {
@@ -6170,10 +6233,8 @@ sub ktpRecoverLostFrag
 
 	my $key = join("\x1e", $server_id, $matchid, int($half), $sequence);
 	return "already rebuilt" if ($g_ktpRecoveredFragKeys{$key});
-	foreach my $seen (@{$g_ktpRecentFrags{$server_id}{int($actor_id)." ".int($victim_id)} || []}) {
-		return "a kill line for this pair arrived but did not match"
-			if (abs($seen->{logged_at} - $epoch) <= $KTP_FRAG_RECOVERY_LINE_SLACK);
-	}
+	return "the victim already has a death logged within ".$KTP_FRAG_RECOVERY_LINE_SLACK." s"
+		if (ktpVictimDiedNear($server_id, $victim_id, $epoch));
 	# A duplicate of a marker that already claimed its row finds nothing to claim either.
 	my $stored = &doQuery("
 		SELECT id FROM hlstats_Events_Frags
@@ -6203,6 +6264,7 @@ sub ktpRecoverLostFrag
 			if (defined($position) && $position =~ /^-?\d+ -?\d+ -?\d+$/);
 	}
 	my $live = ktpRoundLiveAt($s_addr, $matchid, $half, $epoch);
+	my $ended = ktpMatchHasEnded($matchid);
 	my $current = $g_ktpMatchContext{$s_addr};
 	my %context = (defined($current) && $current->{match_id} eq $matchid)
 		? %{$current} : (match_id => $matchid, players_tracked => {});
@@ -6211,7 +6273,7 @@ sub ktpRecoverLostFrag
 	{
 		local $ev_unixtime = $epoch;
 		local $ev_remotetime = $epoch;
-		local $g_ktpMatchContext{$s_addr} = \%context;
+		local $g_ktpMatchContext{$s_addr} = $ended ? undef : \%context;
 		my $server = $g_servers{$s_addr};
 		local @{$server}{qw(nextkillx nextkilly nextkillz nextkillvicx nextkillvicy nextkillvicz)} =
 			("", "", "", "", "", "");
@@ -6231,29 +6293,35 @@ sub ktpRecoverLostFrag
 		killer => int($actor_id), victim => int($victim_id), epoch => $epoch,
 		expires => time() + $KTP_FRAG_RECOVERY_GUARD_TTL,
 	};
-	&printEvent("KTP_FRAG_RECOVERED", "frag_context: kill line never arrived, stored the kill from its marker: match=$matchid half=".int($half)." sequence=$sequence killer=".int($actor_id)." victim=".int($victim_id)." weapon=$weapon event_epoch=$epoch round_live=$live", 1, 1);
+	ktpNoteDeath($server_id, $victim_id, $epoch);
+	&printEvent("KTP_FRAG_RECOVERED", "frag_context: kill line never arrived, stored the kill from its marker: match=$matchid half=".int($half)." sequence=$sequence killer=".int($actor_id)." victim=".int($victim_id)." weapon=$weapon event_epoch=$epoch round_live=$live".($ended ? " untagged: the match already ended" : ""), 1, 1);
 	return "";
 }
 
-# A kill line that turns up after its kill was rebuilt must not count twice. A
-# victim cannot die twice inside the slack, so killer, victim and log second
-# name the kill without the weapon, whose marker spelling can differ.
+# A victim cannot die twice inside the slack, so victim and log second name a rebuilt
+# kill; the weapon is left out because the marker can spell it differently.
 sub ktpConsumeRecoveredFrag
 {
 	my ($server_id, $killer_id, $victim_id, $logged_at, $now) = @_;
 	my $list = $g_ktpRecoveredFrags{$server_id};
-	return undef if (!$list || !defined($logged_at));
+	return (undef, undef) if (!$list || !defined($logged_at));
 	@{$list} = grep { $_->{expires} >= $now } @{$list};
-	my $found;
+	my ($found, $conflict);
 	for my $i (0 .. $#{$list}) {
 		my $r = $list->[$i];
-		next if ($r->{killer} != int($killer_id) || $r->{victim} != int($victim_id) ||
+		next if ($r->{victim} != int($victim_id) ||
 			abs($logged_at - $r->{epoch}) > $KTP_FRAG_RECOVERY_LINE_SLACK);
-		$found = splice(@{$list}, $i, 1);
-		last;
+		if ($r->{killer} == int($killer_id)) {
+			$found = splice(@{$list}, $i, 1);
+			last;
+		}
+		$conflict = $r if (!defined($conflict));
+	}
+	if (!defined($found) && defined($conflict)) {
+		@{$list} = grep { $_ != $conflict } @{$list};
 	}
 	delete $g_ktpRecoveredFrags{$server_id} if (!@{$list});
-	return $found;
+	return ($found, defined($found) ? undef : $conflict);
 }
 # END KTP FRAG RECOVERY
 
@@ -9659,6 +9727,8 @@ sub doEvent_KTPMatchEnd
 	# KTP: Flush all pending event queues and accumulators before aggregation
 	# With queue size 100, up to 100 kills could be in-memory when match ends
 	ktpRetryPendingFragMarkers(time(), $s_addr, $matchid);
+	%g_ktpEndedMatches = () if (scalar(keys %g_ktpEndedMatches) >= 512);
+	$g_ktpEndedMatches{$matchid} = 1;
 	flushEventTable("Frags");
 	flushEventTable("Teamkills");
 	flushEventTable("Suicides");

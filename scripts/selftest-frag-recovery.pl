@@ -69,10 +69,15 @@ my $shipped = join("\n",
 
 # The kill-line branch's own text, from the double-count guard to its doEvent_Frag.
 my ($kill_branch) = ($source =~
-    /\n(\t+my \$ktp_rebuilt = \(\$killer && \$victim\).*?\n\t+\}\n)\t+\} \n\t\t\} elsif \(\$g_servers\{\$s_addr\}->\{play_game\} == L4D\(\) && \$s_output =~ \/\^\n\t+\\\(INCAP\\\)/s);
+    /\n(\t+my \(\$ktp_rebuilt, \$ktp_conflict\) = \(\$killer && \$victim\).*?\n\t+\}\n)\t+\} \n\t\t\} elsif \(\$g_servers\{\$s_addr\}->\{play_game\} == L4D\(\) && \$s_output =~ \/\^\n\t+\\\(INCAP\\\)/s);
 ok(defined($kill_branch), 'control: the kill-line branch carries the double-count guard');
 like($kill_branch // '', qr/else \{\s*\n\s*\$ev_status = &doEvent_Frag\(/,
     'the kill line still reaches doEvent_Frag when nothing was rebuilt');
+my $suicide_notes = () = $source =~
+    /ktpNoteDeath\(\$g_servers\{\$s_addr\}->\{'id'\}, \$ktp_suicide->\{playerid\}, \$ev_remotetime\)\s*\n\s*if \(\$ktp_suicide\);\s*\n\s*\$ev_status = &doEvent_Suicide\(/g;
+is($suicide_notes, 2, 'both suicide branches note the death before doEvent_Suicide');
+like(sub_of($source, 'flushAll'), qr/if \(\$flushevents\)\s*\{.*?ktpRetryPendingFragMarkers\(time\(\) \+ \$KTP_FRAG_RECOVERY_DELAY\);.*?flushEventTable\(\$table\)/s,
+    'shutdown runs every held marker before the event tables are flushed');
 
 # --- collaborators ------------------------------------------------------------
 our (%g_servers, %g_ktpMatchContext, %g_ktpRecentFrags, %g_ktpRecentFragsSwept,
@@ -81,7 +86,8 @@ our (%g_servers, %g_ktpMatchContext, %g_ktpRecentFrags, %g_ktpRecentFragsSwept,
      $v_skill, $update_data, $coords, $i, $j, %g_roles_accum, %g_weapons_accum,
      %g_maps_accum, @logged, @rejected, @table, $next_id, $player_minkills);
 our ($g_player_minkills) = (0);
-our (@g_ktpPendingFragMarkers, %g_ktpRecoveredFrags, %g_ktpRecoveredFragKeys, %g_ktpRoundMarks);
+our (@g_ktpPendingFragMarkers, %g_ktpRecoveredFrags, %g_ktpRecoveredFragKeys, %g_ktpRoundMarks,
+     %g_ktpRecentDeaths, %g_ktpRecentDeathsSwept, %g_ktpEndedMatches, %match_totals);
 
 sub L4D { 99 } sub ZPS { 98 } sub FF { 97 } sub TFC { 96 } sub FOF { 95 } sub PVKII { 94 } sub TF { 93 }
 
@@ -203,6 +209,9 @@ sub execNonQuery {
 }
 sub doQuery {
     my ($sql) = @_;
+    if ($sql =~ /FROM ktp_match_stats\s+WHERE match_id = '([^']*)'\s+AND half = 0\s+LIMIT 1/s) {
+        return FakeSth->new($match_totals{$1} ? $1 : ());
+    }
     my ($where) = ($sql =~ /FROM hlstats_Events_Frags\s+WHERE(.*?)LIMIT 1/s)
         or die "unexpected SELECT: $sql";
     my ($row) = rows_where($where);
@@ -213,19 +222,21 @@ sub doQuery {
 my %IDENT = (
     killer => { name => 'Killer', userid => 11, uniqueid => '0:1:111', team => 'Allies' },
     victim => { name => 'Victim', userid => 12, uniqueid => '0:1:222', team => 'Axis' },
+    other  => { name => 'Other', userid => 13, uniqueid => '0:1:333', team => 'Allies' },
 );
-my %PID = (killer => 501, victim => 502);
+my %PID = (killer => 501, victim => 502, other => 503);
 
 sub reset_world {
     @table = (); $next_id = 100; @logged = (); @rejected = ();
     %g_ktpRecentFrags = (); %g_ktpRecentFragsSwept = ();
     @g_ktpPendingFragMarkers = (); %g_ktpRecoveredFrags = (); %g_ktpRecoveredFragKeys = ();
     %g_ktpRoundMarks = ();
+    %g_ktpRecentDeaths = (); %g_ktpRecentDeathsSwept = (); %g_ktpEndedMatches = (); %match_totals = ();
     $g_stdin = 0;
     $g_event_queue_size = 1_000_000;
     %g_eventtable_data = (Frags => { nullallowed => 0, queue => [] });
     my %players;
-    for my $who (qw(killer victim)) {
+    for my $who (qw(killer victim other)) {
         my $id = $IDENT{$who};
         $players{"$id->{userid}/$id->{uniqueid}"} = bless({
             %{$id}, playerid => $PID{$who}, role => '', is_bot => 0, skill => 1000,
@@ -275,9 +286,10 @@ sub kill_line {
     our ($killer, $victim, $killerinfo, $victiminfo, $killerUniqueId, $victimUniqueId,
          $ev_obj_b, $headshot, $ev_Xcoord, $ev_Ycoord, $ev_Zcoord, $ev_XcoordKV,
          $ev_YcoordKV, $ev_ZcoordKV);
-    ($killer, $victim) = (player('killer'), player('victim'));
-    ($killerinfo, $victiminfo) = ($IDENT{killer}, $IDENT{victim});
-    ($killerUniqueId, $victimUniqueId) = ($IDENT{killer}{uniqueid}, $IDENT{victim}{uniqueid});
+    my $who = $o{killer} // 'killer';
+    ($killer, $victim) = (player($who), player('victim'));
+    ($killerinfo, $victiminfo) = ($IDENT{$who}, $IDENT{victim});
+    ($killerUniqueId, $victimUniqueId) = ($IDENT{$who}{uniqueid}, $IDENT{victim}{uniqueid});
     ($ev_obj_b, $headshot) = ($o{weapon} // 'garand', 0);
     ($ev_Xcoord, $ev_Ycoord, $ev_Zcoord, $ev_XcoordKV, $ev_YcoordKV, $ev_ZcoordKV) = ('') x 6;
     %ev_properties_hash = ();
@@ -372,7 +384,7 @@ marker();
 kill_line(logged_at => $E, read_at => $E + 6, weapon => 'spade');
 retry(time() + 60);
 is(scalar(@table), 1, 'a line that arrived but did not match is not stored a second time');
-like($logged[-1], qr/arrived but did not match/, 'and the refusal says so');
+like($logged[-1], qr/the victim already has a death logged/, 'and the refusal says so');
 
 reset_world();
 marker();
@@ -381,7 +393,7 @@ is(scalar(@table), 1, 'duplicate: first copy rebuilt');
 marker();
 retry(time() + 60);
 is(scalar(@table), 1, 'duplicate: a second copy of the same marker is not rebuilt');
-%g_ktpRecoveredFragKeys = (); %g_ktpRecentFrags = ();
+%g_ktpRecoveredFragKeys = (); %g_ktpRecentFrags = (); %g_ktpRecentDeaths = ();
 marker();
 retry(time() + 60);
 is(scalar(@table), 1, 'duplicate: the stored producer sequence refuses it even without the memory');
@@ -393,6 +405,13 @@ is(marker(), 'rejected', 'log import: a marker with no row is refused at once, a
 reset_world();
 marker(sequence => 0);
 is(scalar(@g_ktpPendingFragMarkers), 0, 'no producer sequence: not held');
+
+reset_world();
+marker();
+delete $g_servers{$s_addr};
+retry(time() + 60);
+is(scalar(@rejected), 1, 'server gone: a held marker is counted as refused, not dropped');
+like($logged[-1], qr/held marker dropped, its server is gone/, 'server gone: and logged');
 
 # --- forced drain ---------------------------------------------------------------
 reset_world();
@@ -423,7 +442,52 @@ reset_world();
 delete $g_ktpMatchContext{$s_addr};
 marker();
 retry(time() + 60);
-is($table[0]{match_id}, $MID, 'half over: the validated producer match still tags the kill');
+is($table[0]{match_id}, $MID, 'half over, match still running: the validated producer match still tags the kill');
 ok(!exists($g_ktpMatchContext{$s_addr}), 'half over: no match context is left behind');
+
+# --- the engine and DODX name different killers for one death ----------------
+reset_world();
+marker();
+kill_line(logged_at => $E, read_at => $E + 4, killer => 'other');
+retry(time() + 60);
+flushEventTable('Frags');
+is(scalar(@table), 1, 'other killer during the hold: the death is not rebuilt a second time');
+is(player('victim')->{deaths}, 1, 'other killer during the hold: the victim dies once');
+is(player('killer')->{kills}, 0, 'other killer during the hold: the marker killer is not credited');
+like($logged[-1], qr/not rebuilt: the victim already has a death logged/, 'other killer during the hold: the refusal says why');
+
+reset_world();
+marker();
+retry(time() + 60);
+@logged = ();
+kill_line(logged_at => $E + 1, read_at => $E + 50, killer => 'other');
+ok(scalar(grep { /^KTP_FRAG_RECOVERY_CONFLICT .*killer=503 for victim=502.*killer=501/ } @logged),
+    'other killer after the rebuild: the conflict is logged under its own tag');
+is(scalar(@{$g_ktpRecoveredFrags{$SERVER_ID} || []}), 0,
+    'other killer after the rebuild: the rebuilt entry is spent, so it alarms once');
+
+reset_world();
+ktpNoteDeath($SERVER_ID, $PID{victim}, $E);
+marker();
+retry(time() + 60);
+is(scalar(@table), 0, 'a suicide logged in the second of the marker blocks the rebuild');
+
+# --- a marker for a match whose end has already run ---------------------------
+reset_world();
+delete $g_ktpMatchContext{$s_addr};
+$g_ktpEndedMatches{$MID} = 1;
+marker();
+retry(time() + 60);
+is(scalar(@table), 1, 'after KTP_MATCH_END: the kill is still rebuilt');
+is($table[0]{match_id}, 'NULL', 'after KTP_MATCH_END: it lands untagged, like a late kill line');
+is($table[0]{producer_match_id}, $MID, 'after KTP_MATCH_END: the producer columns still name the match');
+like((grep { /^KTP_FRAG_RECOVERED / } @logged)[0] // '', qr/untagged: the match already ended/,
+    'after KTP_MATCH_END: the journal says why it is untagged');
+
+reset_world();
+$match_totals{$MID} = 1;
+marker();
+retry(time() + 60);
+is($table[0]{match_id}, 'NULL', 'totals already written (after a restart): untagged too');
 
 done_testing();
