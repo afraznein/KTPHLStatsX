@@ -2,6 +2,41 @@
 
 ## [Unreleased]
 
+### Fixed - a kill whose log line was lost is rebuilt from its frag_context marker
+
+Needs a daemon restart with no match live. No migration.
+
+- **A `frag_context` marker that finds no frag row is held, not refused.** The engine's `killed`
+  line is the only line a kill produces with no sequence, so the producer cannot re-send it when
+  UDP drops it. Its marker is sequenced and re-sent, and carries killer, victim, weapon, both
+  positions, `event_epoch`, match, half and sequence. A marker with a validated producer context
+  that matches no row now waits `$KTP_FRAG_RECOVERY_DELAY` (12 s) and retries the same match. A
+  late kill line in that time is claimed normally.
+- **If no row turns up, the kill is rebuilt from the marker through `doEvent_Frag`**, the handler
+  the kill line uses, so kills, deaths, skill, streaks, weapon and map counters and match players
+  all move. The row is stamped at `event_epoch`, tagged with the marker's validated match and half,
+  and left untagged when a `KTP_ROUND_FREEZE` logged before the kill's second was still in force.
+  The marker then claims the row as usual. One `KTP_FRAG_RECOVERED` line is logged per rebuilt kill.
+- **A kill line that arrives after its kill was rebuilt is not counted again.** For
+  `$KTP_FRAG_RECOVERY_GUARD_TTL` (300 s) a kill line on the same server with the same killer and
+  victim, logged within 2 s of the marker's `event_epoch`, is skipped and logged as
+  `KTP_FRAG_RECOVERED ... late kill line not counted again`.
+- **Not rebuilt (refused as before, with the reason on `KTP_NO_ROW_MATCHED`):** the marker's weapon
+  is `mortar` (DODX's unresolved slot), either player has left or resolves to another player id,
+  the two are now on one team, a kill line for the pair was logged within 2 s but did not match,
+  or a row already carries the marker's producer match, half, epoch and sequence. Markers with no
+  producer context, log imports (`--stdin`) and a full queue (256) are refused at once, as before.
+- A capture health row for the frag stream and `KTP_MATCH_END` both run that half's or match's held
+  markers first, so neither runs ahead of a kill still waiting.
+- The `frag_context` handling moved verbatim from the dispatch branch into
+  `ktpApplyFragContextMarker` so the retry can run it again.
+- Rebuilt rows carry no marker of their own: every existing column already has a meaning. Telling
+  them apart in SQL would need a new `hlstats_Events_Frags` column (for example
+  `frag_rebuilt TINYINT(1) NOT NULL DEFAULT 0`), added in the same single `ALTER` as any other
+  Frags change because the table is MyISAM. Until then the journal line names each one by match,
+  half and sequence.
+- New selftest `scripts/selftest-frag-recovery.pl`, run in CI.
+
 ### Added - shot rows store `frame_gap`, how late the server frame that ran the shot was (migration 058)
 
 Needs migration 058 applied first, then a daemon restart with no match live: the batched shot

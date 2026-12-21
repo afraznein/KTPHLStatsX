@@ -131,8 +131,9 @@ like($headshot_branch, qr/ORDER BY id ASC/,
 like($headshot_branch, qr/AND headshot = 0/,
     'headshot_kill keeps its own claim guard');
 
-my ($frag_branch) = ($source =~
-    /elsif \(\$ev_obj_a eq "frag_context"\) \{(.*?)\n\s*\} elsif \(\$ev_obj_a eq "damage"\)/s);
+my ($frag_branch) = ($source =~ /\nsub ktpApplyFragContextMarker\s*\{(.*?)\n\}/s);
+like($source, qr/elsif \(\$ev_obj_a eq "frag_context"\) \{.*?ktpApplyFragContextMarker\(.*?"first"\);\s*\n\s*\}\s*\n\s*\} elsif \(\$ev_obj_a eq "damage"\)/s,
+    'the frag_context dispatch hands each marker to the shipped handler as a first attempt');
 ok(defined($frag_branch), 'frag_context branch is present');
 like($frag_branch, qr/frag_context_recorded = 1,\s*\r?\n\s*frag_context_certified = "\.\$fc_certified\./,
     'frag_context always claims, and certifies separately');

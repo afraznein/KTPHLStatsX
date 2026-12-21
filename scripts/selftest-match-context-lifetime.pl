@@ -101,6 +101,8 @@ sub printEvent { push(@logged, join(' ', map { defined($_) ? $_ : '' } @_[0, 1])
 sub printAlarm { push(@alarms, join(' ', map { defined($_) ? $_ : '' } @_[0, 1])); return 1; }
 sub flushEventTable { return; }
 sub flushAccumulators { return; }
+our @frag_retries;
+sub ktpRetryPendingFragMarkers { push(@frag_retries, [@_]); return 0; }
 sub ktpPersistMatchScores { push(@persisted, [@_]); return $persist_return; }
 
 {
@@ -390,11 +392,14 @@ sub run_match_end {
            map { [{ x => 1 }] } @run)
         : (undef);
     $g_ktpMatchContext{$A} = { match_id => $MID, half_num => 2 };
+    @frag_retries = ();
     return doEvent_KTPMatchEnd($MID, 'dod_anzio', $status);
 }
 
 reset_state();
 run_match_end('cancelled', [1, 2]);
+is_deeply([map { [@{$_}[1, 2]] } @frag_retries], [[$A, $MID]],
+    'a match end runs its held frag markers before it aggregates');
 my ($status_sql) = grep { /SET end_status/ } @sql;
 like($status_sql // '', qr/SET end_status = 'cancelled'/, 'a cancel is stored as cancelled');
 like($status_sql // '', qr/WHERE match_id = '\Q$MID\E'\s+AND server_id = 42\s*$/s,

@@ -312,8 +312,18 @@ like($capture_prepass, qr/ktpParsePlayerIdentity.*?ktpResolvePlayerIdentity/s,
     'all buffered player-player markers share pure durable identity prepass');
 unlike($capture_prepass, qr/getPlayerInfo/,
     'buffered identity prepass cannot call mutating getPlayerInfo');
-my ($frag_branch) = ($source =~
+my ($frag_dispatch) = ($source =~
     /elsif \(\$ev_obj_a eq "frag_context"\) \{(.*?)\n\s*\} elsif \(\$ev_obj_a eq "damage"\)/s);
+like($frag_dispatch, qr/ktpApplyFragContextMarker\(/,
+    'control: the frag_context dispatch hands the marker to its handler');
+unlike($frag_dispatch, qr/getPlayerInfo/,
+    'frag_context dispatch never calls mutating getPlayerInfo');
+my ($frag_branch) = ($source =~ /\nsub ktpApplyFragContextMarker\s*\{(.*?)\n\}/s);
+my ($frag_recovery) = ($source =~ /# BEGIN KTP FRAG RECOVERY(.*?)# END KTP FRAG RECOVERY/s);
+like($frag_recovery, qr/doEvent_Frag\(/,
+    'control: frag recovery rebuilds the kill through doEvent_Frag');
+unlike($frag_recovery, qr/getPlayerInfo/,
+    'frag recovery never calls mutating getPlayerInfo');
 unlike($frag_branch, qr/getPlayerInfo/,
     'frag_context branch never calls mutating getPlayerInfo');
 like($frag_branch, qr/ktpResolveValidatedProducerEventContext/,
