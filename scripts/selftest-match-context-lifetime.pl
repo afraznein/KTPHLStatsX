@@ -101,6 +101,12 @@ sub printEvent { push(@logged, join(' ', map { defined($_) ? $_ : '' } @_[0, 1])
 sub printAlarm { push(@alarms, join(' ', map { defined($_) ? $_ : '' } @_[0, 1])); return 1; }
 sub flushEventTable { return; }
 sub flushAccumulators { return; }
+our (@frag_retries, %g_ktpEndedMatches);
+# Records whether the match already read as ended when its held markers ran.
+sub ktpRetryPendingFragMarkers {
+    push(@frag_retries, [@_, $g_ktpEndedMatches{$_[2]} ? 'ended' : 'open']);
+    return 0;
+}
 sub ktpPersistMatchScores { push(@persisted, [@_]); return $persist_return; }
 
 {
@@ -390,11 +396,17 @@ sub run_match_end {
            map { [{ x => 1 }] } @run)
         : (undef);
     $g_ktpMatchContext{$A} = { match_id => $MID, half_num => 2 };
+    @frag_retries = (); %g_ktpEndedMatches = ();
     return doEvent_KTPMatchEnd($MID, 'dod_anzio', $status);
 }
 
 reset_state();
 run_match_end('cancelled', [1, 2]);
+is_deeply([map { [@{$_}[1, 2]] } @frag_retries], [[$A, $MID]],
+    'a match end runs its held frag markers before it aggregates');
+is($frag_retries[0][3], 'open',
+    'a match end drains its held markers while the match still reads as open, so they keep the match tag');
+ok($g_ktpEndedMatches{$MID}, 'a match end marks its match ended, so a later rebuild lands untagged');
 my ($status_sql) = grep { /SET end_status/ } @sql;
 like($status_sql // '', qr/SET end_status = 'cancelled'/, 'a cancel is stored as cancelled');
 like($status_sql // '', qr/WHERE match_id = '\Q$MID\E'\s+AND server_id = 42\s*$/s,

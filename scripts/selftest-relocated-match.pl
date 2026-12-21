@@ -43,6 +43,7 @@ sub printEvent { push(@logged, join(' ', map { defined($_) ? $_ : '' } @_[0, 1])
 sub quoteSQL { my ($v) = @_; $v =~ s/\\/\\\\/g; $v =~ s/'/\\'/g; return $v; }
 sub flushEventTable { return; }
 sub flushAccumulators { return; }
+sub ktpRetryPendingFragMarkers { return 0; }
 sub ktpPersistMatchScores { return 0; }
 
 {

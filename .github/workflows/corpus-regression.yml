@@ -32,6 +32,8 @@ jobs:
         run: perl scripts/selftest-getproperties-empty.pl
       - name: Frag-context certification and marker claim rules
         run: perl scripts/selftest-frag-context.pl
+      - name: A kill whose line was lost is rebuilt once from its marker, and never counted twice
+        run: perl scripts/selftest-frag-recovery.pl
       - name: Damage-absence distinction
         run: perl scripts/selftest-damage-absence.pl
       - name: Capture credit reaches both completion codes

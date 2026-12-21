@@ -96,6 +96,9 @@ sub quoteSQL { my ($v) = @_; $v =~ s/\\/\\\\/g; $v =~ s/'/\\'/g; return $v; }
 sub printEvent { push(@logged, join(' ', map { $_ // '' } @_[0, 1])); return 1; }
 sub ktpObserveCaptureMarker { return; }
 sub flushEventTable { return; }
+our (%g_ktpRoundMarks, $ev_remotetime);
+eval body_of('ktpNoteRoundMark') . body_of('ktpRoundLiveAt') . "1;"
+    or die "cannot load shipped round marks: $@";
 sub ktpPersistMatchScores { return 0; }
 
 # A collaborator here, not the subject -- but lifted rather than stubbed, so a
@@ -244,7 +247,12 @@ $g_ktpCaptureSequences{join("\x1e", $s_addr, $MID, 1)} =
     { seq => {}, received => 0, types => {}, rejected => {}, correlation_failures => {} };
 
 # --- freeze ----------------------------------------------------------------------
+$ev_remotetime = $now;
 marker_line("KTP_ROUND_FREEZE (matchid \"$MID\")");
+is(ktpRoundLiveAt($s_addr, $MID, 1, $now + 1), 0,
+    "freeze: a kill rebuilt from its marker after the freeze line is untagged too");
+is(ktpRoundLiveAt($s_addr, $MID, 1, $now), 1,
+    "freeze: a kill in the freeze line's own second keeps the state before it");
 is($g_ktpMatchContext{$s_addr}{round_live}, 0, "KTP_ROUND_FREEZE sets round_live=0");
 is($ev_type, 603, "KTP_ROUND_FREEZE is event type 603");
 is(frag_match_id(), 'NULL', "freeze: a frag is untagged (intended)");
@@ -289,7 +297,12 @@ like($status, qr/dropped/i, "freeze: the legacy drop matches the reject classifi
 
 # --- live again ------------------------------------------------------------------
 $now += 10;
+$ev_remotetime = $now;
 marker_line("KTP_ROUND_LIVE (matchid \"$MID\")");
+is(ktpRoundLiveAt($s_addr, $MID, 1, $now + 1), 1,
+    "live again: a kill rebuilt from its marker after the live line is tagged");
+is(ktpRoundLiveAt($s_addr, $MID, 1, $now - 5), 0,
+    "live again: a kill rebuilt from inside the freeze stays untagged");
 is($g_ktpMatchContext{$s_addr}{round_live}, 1, "KTP_ROUND_LIVE sets round_live=1");
 is(frag_match_id(), "'$MID'", "live again: a frag is tagged");
 $status = flag_state(matchid => undef, half => undef, sequence => undef);

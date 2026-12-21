@@ -1599,6 +1599,7 @@ sub flushAll
 		# were already counted as daemon_received/accepted, so the loss would
 		# surface later as an unexplained health mismatch rather than as an
 		# error. Drain them first, before anything else can exit.
+		ktpRetryPendingFragMarkers(time() + $KTP_FRAG_RECOVERY_DELAY);
 		flushShotEvents();
 		flushShotMissEvents();
 		flushPositionEvents();
@@ -1781,6 +1782,10 @@ our $KTP_BOUNDARY_EPOCH_MAX_LAG = 120;     # seconds a producer boundary may tra
 our $KTP_BOUNDARY_EPOCH_MAX_LEAD = 2;      # seconds it may lead it; whole-second truncation alone gives one
 our $KTP_CONTEXT_MAX_IDLE = 1800;          # seconds with no line naming a server's match before its context is dropped
 our $KTP_REBUILT_CONTEXT_DEADLINE = 660;   # seconds a rebuilt context waits for its first line; two full tech pauses fit inside
+our $KTP_FRAG_RECOVERY_DELAY = 12;         # seconds a marker with no frag row waits for a late kill line before the kill is rebuilt
+our $KTP_FRAG_RECOVERY_MAX_PENDING = 256;  # markers held at once; past this a marker is refused as before
+our $KTP_FRAG_RECOVERY_LINE_SLACK = 2;     # seconds between a kill line's log time and its marker's event_epoch
+our $KTP_FRAG_RECOVERY_GUARD_TTL = 300;    # seconds a rebuilt kill blocks its late kill line
 our $KTP_LATE_HEADSHOT_WINDOW = 30;        # seconds after a boundary that a late frag_context can still refresh headshots
 our $KTP_UNAGGREGATED_CHECK_INTERVAL = 300; # seconds between scans for matches that never aggregated
 our $KTP_UNAGGREGATED_LOOKBACK = 86400;    # seconds back that scan reaches
@@ -2936,21 +2941,35 @@ while ($loop = &getLine()) {
 				my $victimUniqueId = $victiminfo->{"uniqueid"};
 				my $victim         = lookupPlayer($s_addr, $victimId, $victimUniqueId);
 
-				$ev_status = &doEvent_Frag(
-					$killerinfo->{"userid"},
-					$killerinfo->{"uniqueid"},
-					$victiminfo->{"userid"},
-					$victiminfo->{"uniqueid"},
-					$ev_obj_b,
-					$headshot,
-					$ev_Xcoord,
-					$ev_Ycoord,
-					$ev_Zcoord,
-					$ev_XcoordKV,
-					$ev_YcoordKV,
-					$ev_ZcoordKV,
-					%ev_properties_hash
-				);
+				my ($ktp_rebuilt, $ktp_conflict) = ($killer && $victim)
+					? ktpConsumeRecoveredFrag($g_servers{$s_addr}->{'id'}, $killer->{playerid},
+						$victim->{playerid}, $ev_remotetime, time())
+					: (undef, undef);
+				ktpNoteDeath($g_servers{$s_addr}->{'id'}, $victim->{playerid}, $ev_remotetime)
+					if ($victim && !$ktp_rebuilt && !$ktp_conflict);
+				if ($ktp_conflict) {
+					$ev_status = "Kill line skipped, its death was rebuilt from a marker naming another killer: ".$killerUniqueId." -> ".$victimUniqueId." with ".$ev_obj_b;
+					&printEvent("KTP_FRAG_RECOVERY_CONFLICT", "frag_context: kill line names killer=".$killer->{playerid}." for victim=".$victim->{playerid}." whose death at event_epoch=".$ktp_conflict->{epoch}." was rebuilt from a marker naming killer=".$ktp_conflict->{killer}."; kept the rebuilt kill, the line is not stored", 1, 1);
+				} elsif ($ktp_rebuilt) {
+					$ev_status = "Kill already stored from its frag_context marker: ".$killerUniqueId." -> ".$victimUniqueId." with ".$ev_obj_b;
+					&printEvent("KTP_FRAG_RECOVERED", "frag_context: late kill line not counted again, its kill was rebuilt from the marker: killer=".$killer->{playerid}." victim=".$victim->{playerid}." weapon=$ev_obj_b event_epoch=".$ktp_rebuilt->{epoch}, 1, 1);
+				} else {
+					$ev_status = &doEvent_Frag(
+						$killerinfo->{"userid"},
+						$killerinfo->{"uniqueid"},
+						$victiminfo->{"userid"},
+						$victiminfo->{"uniqueid"},
+						$ev_obj_b,
+						$headshot,
+						$ev_Xcoord,
+						$ev_Ycoord,
+						$ev_Zcoord,
+						$ev_XcoordKV,
+						$ev_YcoordKV,
+						$ev_ZcoordKV,
+						%ev_properties_hash
+					);
+				}
 			} 
 		} elsif ($g_servers{$s_addr}->{play_game} == L4D() && $s_output =~ /^
 				\(INCAP\)		# l4d prefix, such as (DEATH) or (INCAP)
@@ -3190,253 +3209,9 @@ while ($loop = &getLine()) {
 					$ev_type = 901;  # KTP frag-context marker
 
 					if ($ktp_actor_player_id && $ktp_victim_player_id) {
-							# Flush pending frags so the kill is in the DB
-							flushEventTable("Frags");
-
-							my $fc_weapon   = $ev_obj_c || "";
-							# BEGIN KTP FRAG WEAPON CLAUSE
-							# DODX reports the precise alternate-fire weapon while the
-							# stock DoD log records the owning/base weapon.  Keep the
-							# association exact on server, actors and producer second,
-							# but accept only these documented one-way aliases.  A broad
-							# weapon fallback could steal an unrelated frag after loss.
-							my %fc_stock_weapon_alias = (
-								"brit_knife"     => "amerknife",
-								"garandbutt"     => "garand",
-								"bayonet"        => "kar",
-								"fcarbine"       => "m1carbine",
-								"scoped_fg42"    => "fg42",
-								"k43butt"        => "k43",
-								"scoped_enfield" => "enfield",
-								"enf_bayonet"    => "enfield",
-							);
-							# "mortar" is not a weapon here, it is DODX's unresolved slot.
-							# weaponData[0] in dodx/Utils.cpp is labelled "mortar" (the real
-							# mortar is DODW_MORTAR=40, labelled "mortar" a second time), and
-							# both death paths in dodx/usermsg.cpp leave the weapon index at 0
-							# when they cannot resolve one -- the Damage hook reads the
-							# attacker's CURRENTLY HELD weapon (0 before the first CurWeapon
-							# message, or when the grenade lookup misses) and the DeathMsg path
-							# falls back to 0 on an unknown weapon name. So the marker says
-							# "mortar" while the stock DoD log records the real weapon:
-							# hlstats_Events_Frags has never held one weapon='mortar' row in
-							# its history, against 122 such markers in five days. The weapon
-							# clause can only fail on these, so drop it and rely on server,
-							# both actors and the producer window -- a victim cannot die twice
-							# inside it, so killer+victim already identifies the kill.
-							my $fc_weapon_where = "";
-							my @fc_weapon_candidates;
-							if ($fc_weapon ne "mortar") {
-								@fc_weapon_candidates = ($fc_weapon);
-								push @fc_weapon_candidates, $fc_stock_weapon_alias{$fc_weapon}
-									if exists $fc_stock_weapon_alias{$fc_weapon};
-								$fc_weapon_where = "AND weapon IN (".join(", ", map {
-									"'".quoteSQL($_)."'"
-								} @fc_weapon_candidates).") ";
-							}
-							# END KTP FRAG WEAPON CLAUSE
-							# The claim guard cannot also vouch for what was claimed: getProperties yields
-							# "" for an empty field, which Perl numifies into a measured-looking 0. Bounds
-							# are the narrower of column and producer, so a bad value cannot abort the UPDATE.
-							# BEGIN KTP FRAG CONTEXT PAYLOAD
-							my @fc_context_spec = (
-								["headshot",              0,  0,     1],
-								["k_prone",               0, -128, 127],
-								["v_prone",               0, -128, 127],
-								["k_scope",               0,  0,     1],
-								["v_scope",               0,  0,     1],
-								["k_clip",               -1, -1, 32767],
-								["k_ammo",               -1, -1, 32767],
-								["v_clip",               -1, -1, 32767],
-								["v_ammo",               -1, -1, 32767],
-								["is_last_flag_defense",  0,  0,     1],
-							);
-							my (%fc_context, @fc_unusable);
-							foreach my $fc_field (@fc_context_spec) {
-								my ($fc_name, $fc_unknown, $fc_min, $fc_max) = @{$fc_field};
-								my $fc_raw = $ev_properties_hash{$fc_name};
-								if (defined($fc_raw) && $fc_raw =~ /^-?\d+\z/
-									&& $fc_raw >= $fc_min && $fc_raw <= $fc_max) {
-									$fc_context{$fc_name} = int($fc_raw);
-								} else {
-									$fc_context{$fc_name} = $fc_unknown;
-									push(@fc_unusable, $fc_name."=".
-										(defined($fc_raw) ? "'".$fc_raw."'" : "<absent>"));
-								}
-							}
-							# A partial payload still carries a real headshot, which feeds the ladder, so
-							# the row is written and claimed either way -- only the certification is held.
-							my $fc_certified = @fc_unusable ? 0 : 1;
-							if (@fc_unusable) {
-								&printEvent("KTP_BAD_PROPERTY", "frag_context: context not certified for killer=".$ktp_actor_player_id." victim=".$ktp_victim_player_id.", unusable: ".join(" ", @fc_unusable), 1, 1);
-							}
-							# END KTP FRAG CONTEXT PAYLOAD
-							my ($fc_half, $fc_map, $fc_context_source);
-							my $fc_context_error = "legacy producer context absent";
-							my $fc_has_explicit_context =
-								ktpHasExplicitProducerContext($ev_properties_hash{"matchid"});
-							if ($fc_has_explicit_context) {
-								($fc_half, $fc_map, $fc_context_error, $fc_context_source) =
-									ktpResolveValidatedProducerEventContext(
-										$ev_properties_hash{"matchid"},
-										$ev_properties_hash{"half"},
-										$ev_properties_hash{"game_time"},
-										$ev_properties_hash{"event_epoch"});
-							}
-							my $fc_clock_sql = "";
-							if ($fc_context_error eq "") {
-								$fc_clock_sql = ", game_time = ".($ev_properties_hash{"game_time"} + 0).
-									", event_epoch = ".int($ev_properties_hash{"event_epoch"}).
-									", producer_match_id = '".quoteSQL($ev_properties_hash{"matchid"})."'".
-									", producer_half = ".int($fc_half).
-									", producer_sequence = ".int($ev_properties_hash{"sequence"} // 0);
-							} elsif ($fc_has_explicit_context) {
-								ktpWarnProducerClock("frag_context", $fc_context_error);
-							}
-							my ($fc_time_where, $fc_match_description, $fc_order_by,
-								$fc_seen, $fc_seen_offset);
-							# eventTime is daemon receipt time (no --timestamp on the
-							# production cmdline), so UDP transit plus sub-second host
-							# clock offset pushes 15-45% of kills into the neighboring
-							# second and the exact-second join drops them (28.4% of
-							# corpus frags untagged; FRAG_CONTEXT_COVERAGE_TRIAGE
-							# 20260906). Widen to [epoch-2, epoch+2) and pick the row
-							# closest to the producer epoch.
-							#
-							# The first cut of this used [epoch-1, epoch+2): one second of
-							# headroom below the producer epoch, two above. Measured drift on
-							# rows that DID match (in-match, 2026-09-20 on) is almost entirely
-							# negative -- delta -1: 7,107, 0: 30,108, +1: 269 -- so 19% sat
-							# against the tight edge while the wide edge went nearly unused,
-							# and the residual misses pile up just below it. Symmetric at 2s.
-							# BEGIN KTP FRAG TIME CLAUSE
-							# ksc_emit_frag_context stamps event_epoch before it looks up the
-							# match, so an untracked kill carries the kill's own second too --
-							# correlating on it keeps the clock columns above match-gated while
-							# the join stops depending on when we happened to read the marker.
-							my $fc_event_epoch = ($fc_context_error eq "")
-								? int($ev_properties_hash{"event_epoch"})
-								: ktpUntrackedProducerSecond(
-									$ev_properties_hash{"event_epoch"}, $ev_unixtime);
-							if (defined($fc_event_epoch)) {
-								$fc_time_where =
-									"AND eventTime >= FROM_UNIXTIME(".($fc_event_epoch - 2).") ".
-									"AND eventTime < FROM_UNIXTIME(".($fc_event_epoch + 2).")";
-								$fc_match_description = ($fc_context_error eq "")
-									? "producer second (+/-2s)" : "untracked producer second (+/-2s)";
-								$fc_order_by =
-									"ABS(UNIX_TIMESTAMP(eventTime) - ".$fc_event_epoch.") ASC, id ASC";
-								# A backlogged daemon stamps the row seconds after the kill was
-								# logged, so join on the kill's own log second when we saw it.
-								($fc_seen, $fc_seen_offset) = ktpFindRecordedFrag(
-									$g_servers{$s_addr}->{'id'}, int($ktp_actor_player_id),
-									int($ktp_victim_player_id), \@fc_weapon_candidates, $fc_event_epoch);
-								if (defined($fc_seen) && !ref($fc_seen)) {
-									$fc_time_where = "AND 1 = 0";
-									$fc_match_description = "unambiguous logged-second";
-								} elsif (defined($fc_seen)) {
-									$fc_time_where = "AND eventTime = FROM_UNIXTIME(".int($fc_seen->{row_at}).")";
-									$fc_match_description = "logged-second";
-									$fc_order_by = "id ASC";
-									if ($fc_seen_offset > 0) {
-										# An earlier same-pair kill read in the same second is still
-										# unclaimed, so ORDER BY id alone would hand us its row.
-										my $fc_skip = &doQuery("
-											SELECT id FROM hlstats_Events_Frags
-											WHERE serverId = ".$g_servers{$s_addr}->{'id'}."
-											AND killerId = ".int($ktp_actor_player_id)."
-											AND victimId = ".int($ktp_victim_player_id)."
-											$fc_weapon_where
-											AND frag_context_recorded = 0
-											$fc_time_where
-											ORDER BY id ASC
-											LIMIT ".int($fc_seen_offset).", 1
-										");
-										my $fc_seen_id;
-										if ($fc_skip) {
-											($fc_seen_id) = $fc_skip->fetchrow_array();
-											$fc_skip->finish();
-										}
-										$fc_time_where = defined($fc_seen_id)
-											? "AND id = ".int($fc_seen_id)
-											: "AND 1 = 0";
-									}
-								}
-							} else {
-								$fc_time_where =
-									"AND eventTime >= FROM_UNIXTIME(".($ev_unixtime - 10).")";
-								$fc_match_description = "legacy receipt window";
-								$fc_order_by = "id ASC";
-							}
-							# END KTP FRAG TIME CLAUSE
-
-							# k_position/v_position are "x y z" (ksc_origin_str's format,
-							# same as assist/break positions) -- present only when the
-							# plugin-side origin read succeeded; Phase 5's positions
-							# guard (never fabricate 0 0 0) applies here too.
-							# Not part of certification: nullable, so NULL already says unknown.
-							my $fc_pos_sql = "";
-							if (defined($ev_properties_hash{"k_position"}) && $ev_properties_hash{"k_position"} =~ /^(-?\d+)\s+(-?\d+)\s+(-?\d+)$/) {
-								$fc_pos_sql .= ", pos_x = $1, pos_y = $2, pos_z = $3";
-							}
-							if (defined($ev_properties_hash{"v_position"}) && $ev_properties_hash{"v_position"} =~ /^(-?\d+)\s+(-?\d+)\s+(-?\d+)$/) {
-								$fc_pos_sql .= ", pos_victim_x = $1, pos_victim_y = $2, pos_victim_z = $3";
-							}
-
-							# Authoritative producer clocks join only inside the narrow
-							# producer window above, ordered nearest-epoch-first, so a
-							# lost marker can shift a later clock only when the same
-							# killer/victim/weapon repeats within ~2s -- accepted for the
-							# 28.4% coverage recovery. Old/sentinel emitters retain the
-							# preexisting receipt-window tactical update, but those rows
-							# receive no producer clocks.
-							my $fc_rv = &execNonQuery("
-								UPDATE hlstats_Events_Frags
-								SET headshot = ".$fc_context{'headshot'}.",
-									k_prone = ".$fc_context{'k_prone'}.",
-									v_prone = ".$fc_context{'v_prone'}.",
-									k_scope = ".$fc_context{'k_scope'}.",
-									v_scope = ".$fc_context{'v_scope'}.",
-									k_clip = ".$fc_context{'k_clip'}.",
-									k_ammo = ".$fc_context{'k_ammo'}.",
-									v_clip = ".$fc_context{'v_clip'}.",
-									v_ammo = ".$fc_context{'v_ammo'}.",
-									is_last_flag_defense = ".$fc_context{'is_last_flag_defense'}.",
-									k_yaw = ".ktpAngleOrNull($ev_properties_hash{'k_yaw'}).",
-									k_pitch = ".ktpAngleOrNull($ev_properties_hash{'k_pitch'}).",
-									v_yaw = ".ktpAngleOrNull($ev_properties_hash{'v_yaw'}).",
-									v_pitch = ".ktpAngleOrNull($ev_properties_hash{'v_pitch'}).",
-									frag_context_recorded = 1,
-									frag_context_certified = ".$fc_certified.",
-									causal_parent_life_sequence = ".ktpLinkSeqOrNull($ev_properties_hash{'causal_parent_life'})."
-									$fc_pos_sql
-									$fc_clock_sql
-								WHERE serverId = ".$g_servers{$s_addr}->{'id'}."
-								AND killerId = ".int($ktp_actor_player_id)."
-								AND victimId = ".int($ktp_victim_player_id)."
-								$fc_weapon_where
-								AND frag_context_recorded = 0
-								$fc_time_where
-								ORDER BY $fc_order_by
-								LIMIT 1
-							");
-							if (defined($fc_rv) && $fc_rv == 0) {
-								ktpRejectCaptureMarker("frag", \%ev_properties_hash, 1,
-									"frag_context: no matching frag row in the window");
-								&printEvent("KTP_NO_ROW_MATCHED", "frag_context: no $fc_match_description frag for killer=".$ktp_actor_player_id." victim=".$ktp_victim_player_id." weapon=$fc_weapon -- the frag line never arrived, or it landed outside the window (both happen, roughly half each)", 1, 1);
-							}
-							ktpRejectCaptureMarker("frag", \%ev_properties_hash, 0,
-								"frag_context: SQL write returned no row")
-								if (!defined($fc_rv));
-							$fc_seen->{claimed} = 1
-								if (defined($fc_rv) && $fc_rv > 0 && ref($fc_seen));
-							if (defined($fc_rv) && $fc_rv > 0 &&
-								!defined($g_ktpMatchContext{$s_addr}) &&
-								ktpBoundaryIsRecent($s_addr, time())) {
-								ktpRefreshLateHeadshots(
-									$g_servers{$s_addr}->{'id'}, $ktp_actor_player_id);
-							}
-							$ev_status = "Frag context marked for ".$ktp_actor_identity->{"uniqueid"}." -> ".$ktp_victim_identity->{"uniqueid"}." with $fc_weapon";
+						$ev_status = ktpApplyFragContextMarker($ktp_actor_identity,
+							$ktp_victim_identity, $ktp_actor_player_id, $ktp_victim_player_id,
+							$ev_obj_c || "", { %ev_properties_hash }, "first");
 					}
 				} elsif ($ev_obj_a eq "damage") {
 					# KTP: Per-hit damage ledger marker from ktp_stats_capture.inc,
@@ -3715,6 +3490,9 @@ while ($loop = &getLine()) {
 				$ev_type = 4;
 				
 				if ($playerinfo) {
+					my $ktp_suicide = lookupPlayer($s_addr, $playerinfo->{"userid"}, $playerinfo->{"uniqueid"});
+					ktpNoteDeath($g_servers{$s_addr}->{'id'}, $ktp_suicide->{playerid}, $ev_remotetime)
+						if ($ktp_suicide);
 					$ev_status = &doEvent_Suicide(
 						$playerinfo->{"userid"},
 						$playerinfo->{"uniqueid"},
@@ -3800,6 +3578,9 @@ while ($loop = &getLine()) {
 				$ev_type = 4;
 				
 				if ($playerinfo) {
+					my $ktp_suicide = lookupPlayer($s_addr, $playerinfo->{"userid"}, $playerinfo->{"uniqueid"});
+					ktpNoteDeath($g_servers{$s_addr}->{'id'}, $ktp_suicide->{playerid}, $ev_remotetime)
+						if ($ktp_suicide);
 					$ev_status = &doEvent_Suicide(
 						$playerinfo->{"userid"},
 						$playerinfo->{"uniqueid"},
@@ -4632,6 +4413,7 @@ while ($loop = &getLine()) {
 			$ev_type = 603;  # KTP event type
 			if (defined($g_ktpMatchContext{$s_addr})) {
 				$g_ktpMatchContext{$s_addr}{round_live} = 0;
+				ktpNoteRoundMark($s_addr, $g_ktpMatchContext{$s_addr}, $ev_remotetime, 0);
 				&printEvent("KTP_DEBUG", "KTP_ROUND_FREEZE: match=$g_ktpMatchContext{$s_addr}{match_id}", 1);
 			}
 		} elsif ($s_output =~ /^KTP_ROUND_LIVE\s+(.*)$/) {
@@ -4641,6 +4423,7 @@ while ($loop = &getLine()) {
 			$ev_type = 604;  # KTP event type
 			if (defined($g_ktpMatchContext{$s_addr})) {
 				$g_ktpMatchContext{$s_addr}{round_live} = 1;
+				ktpNoteRoundMark($s_addr, $g_ktpMatchContext{$s_addr}, $ev_remotetime, 1);
 				&printEvent("KTP_DEBUG", "KTP_ROUND_LIVE: match=$g_ktpMatchContext{$s_addr}{match_id}", 1);
 			}
 		} elsif ($s_output =~ /^KTP_CAPTURE_MANIFEST\s+(.*)$/) {
@@ -5098,6 +4881,7 @@ EOT
 	} # end per-packet for loop
 
 	ktpFlushResendRequests() if (!$g_stdin);
+	ktpRetryPendingFragMarkers(time()) if (!$g_stdin);
 
 	while( my($server) = each(%g_servers))
 	{	
@@ -6017,6 +5801,535 @@ sub ktpUntrackedProducerSecond
 	return int($epoch);
 }
 # END KTP RECENT FRAGS
+
+# BEGIN KTP FRAG CONTEXT MARKER
+# $attempt is "first" for a marker read off the wire, "retry" when a deferred one
+# comes due, and "recovered" once its kill has been rebuilt from the marker.
+sub ktpApplyFragContextMarker
+{
+	my ($ktp_actor_identity, $ktp_victim_identity, $ktp_actor_player_id,
+		$ktp_victim_player_id, $ev_obj_c, $marker, $attempt) = @_;
+	local %ev_properties_hash = %{$marker};
+
+	# Flush pending frags so the kill is in the DB
+	flushEventTable("Frags");
+
+	my $fc_weapon   = $ev_obj_c || "";
+	# BEGIN KTP FRAG WEAPON CLAUSE
+	# DODX reports the precise alternate-fire weapon while the
+	# stock DoD log records the owning/base weapon.  Keep the
+	# association exact on server, actors and producer second,
+	# but accept only these documented one-way aliases.  A broad
+	# weapon fallback could steal an unrelated frag after loss.
+	my %fc_stock_weapon_alias = (
+		"brit_knife"     => "amerknife",
+		"garandbutt"     => "garand",
+		"bayonet"        => "kar",
+		"fcarbine"       => "m1carbine",
+		"scoped_fg42"    => "fg42",
+		"k43butt"        => "k43",
+		"scoped_enfield" => "enfield",
+		"enf_bayonet"    => "enfield",
+	);
+	# "mortar" is not a weapon here, it is DODX's unresolved slot.
+	# weaponData[0] in dodx/Utils.cpp is labelled "mortar" (the real
+	# mortar is DODW_MORTAR=40, labelled "mortar" a second time), and
+	# both death paths in dodx/usermsg.cpp leave the weapon index at 0
+	# when they cannot resolve one -- the Damage hook reads the
+	# attacker's CURRENTLY HELD weapon (0 before the first CurWeapon
+	# message, or when the grenade lookup misses) and the DeathMsg path
+	# falls back to 0 on an unknown weapon name. So the marker says
+	# "mortar" while the stock DoD log records the real weapon:
+	# hlstats_Events_Frags has never held one weapon='mortar' row in
+	# its history, against 122 such markers in five days. The weapon
+	# clause can only fail on these, so drop it and rely on server,
+	# both actors and the producer window -- a victim cannot die twice
+	# inside it, so killer+victim already identifies the kill.
+	my $fc_weapon_where = "";
+	my @fc_weapon_candidates;
+	if ($fc_weapon ne "mortar") {
+		@fc_weapon_candidates = ($fc_weapon);
+		push @fc_weapon_candidates, $fc_stock_weapon_alias{$fc_weapon}
+			if exists $fc_stock_weapon_alias{$fc_weapon};
+		$fc_weapon_where = "AND weapon IN (".join(", ", map {
+			"'".quoteSQL($_)."'"
+		} @fc_weapon_candidates).") ";
+	}
+	# END KTP FRAG WEAPON CLAUSE
+	# The claim guard cannot also vouch for what was claimed: getProperties yields
+	# "" for an empty field, which Perl numifies into a measured-looking 0. Bounds
+	# are the narrower of column and producer, so a bad value cannot abort the UPDATE.
+	# BEGIN KTP FRAG CONTEXT PAYLOAD
+	my @fc_context_spec = (
+		["headshot",              0,  0,     1],
+		["k_prone",               0, -128, 127],
+		["v_prone",               0, -128, 127],
+		["k_scope",               0,  0,     1],
+		["v_scope",               0,  0,     1],
+		["k_clip",               -1, -1, 32767],
+		["k_ammo",               -1, -1, 32767],
+		["v_clip",               -1, -1, 32767],
+		["v_ammo",               -1, -1, 32767],
+		["is_last_flag_defense",  0,  0,     1],
+	);
+	my (%fc_context, @fc_unusable);
+	foreach my $fc_field (@fc_context_spec) {
+		my ($fc_name, $fc_unknown, $fc_min, $fc_max) = @{$fc_field};
+		my $fc_raw = $ev_properties_hash{$fc_name};
+		if (defined($fc_raw) && $fc_raw =~ /^-?\d+\z/
+			&& $fc_raw >= $fc_min && $fc_raw <= $fc_max) {
+			$fc_context{$fc_name} = int($fc_raw);
+		} else {
+			$fc_context{$fc_name} = $fc_unknown;
+			push(@fc_unusable, $fc_name."=".
+				(defined($fc_raw) ? "'".$fc_raw."'" : "<absent>"));
+		}
+	}
+	# A partial payload still carries a real headshot, which feeds the ladder, so
+	# the row is written and claimed either way -- only the certification is held.
+	my $fc_certified = @fc_unusable ? 0 : 1;
+	if (@fc_unusable) {
+		&printEvent("KTP_BAD_PROPERTY", "frag_context: context not certified for killer=".$ktp_actor_player_id." victim=".$ktp_victim_player_id.", unusable: ".join(" ", @fc_unusable), 1, 1);
+	}
+	# END KTP FRAG CONTEXT PAYLOAD
+	my ($fc_half, $fc_map, $fc_context_source);
+	my $fc_context_error = "legacy producer context absent";
+	my $fc_has_explicit_context =
+		ktpHasExplicitProducerContext($ev_properties_hash{"matchid"});
+	if ($fc_has_explicit_context) {
+		($fc_half, $fc_map, $fc_context_error, $fc_context_source) =
+			ktpResolveValidatedProducerEventContext(
+				$ev_properties_hash{"matchid"},
+				$ev_properties_hash{"half"},
+				$ev_properties_hash{"game_time"},
+				$ev_properties_hash{"event_epoch"});
+	}
+	my $fc_clock_sql = "";
+	if ($fc_context_error eq "") {
+		$fc_clock_sql = ", game_time = ".($ev_properties_hash{"game_time"} + 0).
+			", event_epoch = ".int($ev_properties_hash{"event_epoch"}).
+			", producer_match_id = '".quoteSQL($ev_properties_hash{"matchid"})."'".
+			", producer_half = ".int($fc_half).
+			", producer_sequence = ".int($ev_properties_hash{"sequence"} // 0);
+	} elsif ($fc_has_explicit_context) {
+		ktpWarnProducerClock("frag_context", $fc_context_error);
+	}
+	my ($fc_time_where, $fc_match_description, $fc_order_by,
+		$fc_seen, $fc_seen_offset);
+	# eventTime is daemon receipt time (no --timestamp on the
+	# production cmdline), so UDP transit plus sub-second host
+	# clock offset pushes 15-45% of kills into the neighboring
+	# second and the exact-second join drops them (28.4% of
+	# corpus frags untagged; FRAG_CONTEXT_COVERAGE_TRIAGE
+	# 20260906). Widen to [epoch-2, epoch+2) and pick the row
+	# closest to the producer epoch.
+	#
+	# The first cut of this used [epoch-1, epoch+2): one second of
+	# headroom below the producer epoch, two above. Measured drift on
+	# rows that DID match (in-match, 2026-09-20 on) is almost entirely
+	# negative -- delta -1: 7,107, 0: 30,108, +1: 269 -- so 19% sat
+	# against the tight edge while the wide edge went nearly unused,
+	# and the residual misses pile up just below it. Symmetric at 2s.
+	# BEGIN KTP FRAG TIME CLAUSE
+	# ksc_emit_frag_context stamps event_epoch before it looks up the
+	# match, so an untracked kill carries the kill's own second too --
+	# correlating on it keeps the clock columns above match-gated while
+	# the join stops depending on when we happened to read the marker.
+	my $fc_event_epoch = ($fc_context_error eq "")
+		? int($ev_properties_hash{"event_epoch"})
+		: ktpUntrackedProducerSecond(
+			$ev_properties_hash{"event_epoch"}, $ev_unixtime);
+	if (defined($fc_event_epoch)) {
+		$fc_time_where =
+			"AND eventTime >= FROM_UNIXTIME(".($fc_event_epoch - 2).") ".
+			"AND eventTime < FROM_UNIXTIME(".($fc_event_epoch + 2).")";
+		$fc_match_description = ($fc_context_error eq "")
+			? "producer second (+/-2s)" : "untracked producer second (+/-2s)";
+		$fc_order_by =
+			"ABS(UNIX_TIMESTAMP(eventTime) - ".$fc_event_epoch.") ASC, id ASC";
+		# A backlogged daemon stamps the row seconds after the kill was
+		# logged, so join on the kill's own log second when we saw it.
+		($fc_seen, $fc_seen_offset) = ktpFindRecordedFrag(
+			$g_servers{$s_addr}->{'id'}, int($ktp_actor_player_id),
+			int($ktp_victim_player_id), \@fc_weapon_candidates, $fc_event_epoch);
+		if (defined($fc_seen) && !ref($fc_seen)) {
+			$fc_time_where = "AND 1 = 0";
+			$fc_match_description = "unambiguous logged-second";
+		} elsif (defined($fc_seen)) {
+			$fc_time_where = "AND eventTime = FROM_UNIXTIME(".int($fc_seen->{row_at}).")";
+			$fc_match_description = "logged-second";
+			$fc_order_by = "id ASC";
+			if ($fc_seen_offset > 0) {
+				# An earlier same-pair kill read in the same second is still
+				# unclaimed, so ORDER BY id alone would hand us its row.
+				my $fc_skip = &doQuery("
+					SELECT id FROM hlstats_Events_Frags
+					WHERE serverId = ".$g_servers{$s_addr}->{'id'}."
+					AND killerId = ".int($ktp_actor_player_id)."
+					AND victimId = ".int($ktp_victim_player_id)."
+					$fc_weapon_where
+					AND frag_context_recorded = 0
+					$fc_time_where
+					ORDER BY id ASC
+					LIMIT ".int($fc_seen_offset).", 1
+				");
+				my $fc_seen_id;
+				if ($fc_skip) {
+					($fc_seen_id) = $fc_skip->fetchrow_array();
+					$fc_skip->finish();
+				}
+				$fc_time_where = defined($fc_seen_id)
+					? "AND id = ".int($fc_seen_id)
+					: "AND 1 = 0";
+			}
+		}
+	} else {
+		$fc_time_where =
+			"AND eventTime >= FROM_UNIXTIME(".($ev_unixtime - 10).")";
+		$fc_match_description = "legacy receipt window";
+		$fc_order_by = "id ASC";
+	}
+	# END KTP FRAG TIME CLAUSE
+
+	# k_position/v_position are "x y z" (ksc_origin_str's format,
+	# same as assist/break positions) -- present only when the
+	# plugin-side origin read succeeded; Phase 5's positions
+	# guard (never fabricate 0 0 0) applies here too.
+	# Not part of certification: nullable, so NULL already says unknown.
+	my $fc_pos_sql = "";
+	if (defined($ev_properties_hash{"k_position"}) && $ev_properties_hash{"k_position"} =~ /^(-?\d+)\s+(-?\d+)\s+(-?\d+)$/) {
+		$fc_pos_sql .= ", pos_x = $1, pos_y = $2, pos_z = $3";
+	}
+	if (defined($ev_properties_hash{"v_position"}) && $ev_properties_hash{"v_position"} =~ /^(-?\d+)\s+(-?\d+)\s+(-?\d+)$/) {
+		$fc_pos_sql .= ", pos_victim_x = $1, pos_victim_y = $2, pos_victim_z = $3";
+	}
+
+	# Authoritative producer clocks join only inside the narrow
+	# producer window above, ordered nearest-epoch-first, so a
+	# lost marker can shift a later clock only when the same
+	# killer/victim/weapon repeats within ~2s -- accepted for the
+	# 28.4% coverage recovery. Old/sentinel emitters retain the
+	# preexisting receipt-window tactical update, but those rows
+	# receive no producer clocks.
+	my $fc_rv = &execNonQuery("
+		UPDATE hlstats_Events_Frags
+		SET headshot = ".$fc_context{'headshot'}.",
+			k_prone = ".$fc_context{'k_prone'}.",
+			v_prone = ".$fc_context{'v_prone'}.",
+			k_scope = ".$fc_context{'k_scope'}.",
+			v_scope = ".$fc_context{'v_scope'}.",
+			k_clip = ".$fc_context{'k_clip'}.",
+			k_ammo = ".$fc_context{'k_ammo'}.",
+			v_clip = ".$fc_context{'v_clip'}.",
+			v_ammo = ".$fc_context{'v_ammo'}.",
+			is_last_flag_defense = ".$fc_context{'is_last_flag_defense'}.",
+			k_yaw = ".ktpAngleOrNull($ev_properties_hash{'k_yaw'}).",
+			k_pitch = ".ktpAngleOrNull($ev_properties_hash{'k_pitch'}).",
+			v_yaw = ".ktpAngleOrNull($ev_properties_hash{'v_yaw'}).",
+			v_pitch = ".ktpAngleOrNull($ev_properties_hash{'v_pitch'}).",
+			frag_context_recorded = 1,
+			frag_context_certified = ".$fc_certified.",
+			causal_parent_life_sequence = ".ktpLinkSeqOrNull($ev_properties_hash{'causal_parent_life'})."
+			$fc_pos_sql
+			$fc_clock_sql
+		WHERE serverId = ".$g_servers{$s_addr}->{'id'}."
+		AND killerId = ".int($ktp_actor_player_id)."
+		AND victimId = ".int($ktp_victim_player_id)."
+		$fc_weapon_where
+		AND frag_context_recorded = 0
+		$fc_time_where
+		ORDER BY $fc_order_by
+		LIMIT 1
+	");
+	if (defined($fc_rv) && $fc_rv == 0) {
+		my $fc_marker_status = "Frag context for ".$ktp_actor_identity->{"uniqueid"}." -> ".$ktp_victim_identity->{"uniqueid"}." with $fc_weapon";
+		# The kill line has no sequence, so the producer cannot re-send a lost one.
+		if ($attempt eq "first" && $fc_context_error eq "" &&
+			ktpDeferFragContextMarker($ktp_actor_identity, $ktp_victim_identity,
+				$ktp_actor_player_id, $ktp_victim_player_id, $fc_weapon,
+				\%ev_properties_hash)) {
+			return ktpFragContextResult("$fc_marker_status deferred: no frag row yet", "deferred");
+		}
+		my $fc_unrecovered = "";
+		if ($attempt eq "retry" && $fc_context_error eq "") {
+			$fc_unrecovered = ktpRecoverLostFrag($ktp_actor_identity, $ktp_victim_identity,
+				$ktp_actor_player_id, $ktp_victim_player_id, \@fc_weapon_candidates,
+				$fc_half, \%ev_properties_hash);
+			return ktpApplyFragContextMarker($ktp_actor_identity, $ktp_victim_identity,
+				$ktp_actor_player_id, $ktp_victim_player_id, $fc_weapon,
+				{ %ev_properties_hash }, "recovered")
+				if ($fc_unrecovered eq "");
+		}
+		ktpRejectCaptureMarker("frag", \%ev_properties_hash, 1,
+			"frag_context: no matching frag row in the window");
+		&printEvent("KTP_NO_ROW_MATCHED", "frag_context: no $fc_match_description frag for killer=".$ktp_actor_player_id." victim=".$ktp_victim_player_id." weapon=$fc_weapon -- the frag line never arrived, or it landed outside the window (both happen, roughly half each)".($fc_unrecovered ne "" ? "; not rebuilt: $fc_unrecovered" : ""), 1, 1);
+		return ktpFragContextResult("$fc_marker_status: no frag row", "rejected");
+	}
+	ktpRejectCaptureMarker("frag", \%ev_properties_hash, 0,
+		"frag_context: SQL write returned no row")
+		if (!defined($fc_rv));
+	$fc_seen->{claimed} = 1
+		if (defined($fc_rv) && $fc_rv > 0 && ref($fc_seen));
+	if (defined($fc_rv) && $fc_rv > 0 &&
+		!defined($g_ktpMatchContext{$s_addr}) &&
+		ktpBoundaryIsRecent($s_addr, time())) {
+		ktpRefreshLateHeadshots(
+			$g_servers{$s_addr}->{'id'}, $ktp_actor_player_id);
+	}
+	return ktpFragContextResult("Frag context marked for ".$ktp_actor_identity->{"uniqueid"}." -> ".$ktp_victim_identity->{"uniqueid"}." with $fc_weapon", "claimed");
+}
+# END KTP FRAG CONTEXT MARKER
+
+# BEGIN KTP FRAG RECOVERY
+# A frag_context marker that finds no row is held for $KTP_FRAG_RECOVERY_DELAY
+# seconds so a late kill line can still claim it. If none does, the kill is
+# rebuilt from the marker and run through doEvent_Frag, the same handler the
+# kill line uses, so skill, streaks, counters and match tagging all apply.
+our @g_ktpPendingFragMarkers;
+our %g_ktpRecoveredFrags;      # serverId -> [ { killer, victim, epoch, expires } ]
+our %g_ktpRecoveredFragKeys;   # serverId/match/half/sequence -> 1
+our %g_ktpRoundMarks;          # addr/match/half -> [ { at, live } ] in host-clock order
+our %g_ktpRecentDeaths;        # serverId -> victim playerId -> [ logged second ]
+our %g_ktpRecentDeathsSwept;   # serverId -> newest second swept against
+our %g_ktpEndedMatches;        # match id -> 1 once KTP_MATCH_END has run for it
+
+sub ktpFragContextResult
+{
+	my ($status, $outcome) = @_;
+	return wantarray ? ($status, $outcome) : $status;
+}
+
+sub ktpDeferFragContextMarker
+{
+	my ($actor_identity, $victim_identity, $actor_id, $victim_id, $weapon, $props) = @_;
+	return 0 if ($g_stdin);
+	return 0 if (!defined($props->{sequence}) || $props->{sequence} !~ /^[1-9]\d{0,9}$/);
+	return 0 if (scalar(@g_ktpPendingFragMarkers) >= $KTP_FRAG_RECOVERY_MAX_PENDING);
+	push @g_ktpPendingFragMarkers, {
+		addr => $s_addr, due => time() + $KTP_FRAG_RECOVERY_DELAY,
+		actor_identity => { %{$actor_identity} }, victim_identity => { %{$victim_identity} },
+		actor_id => $actor_id, victim_id => $victim_id, weapon => $weapon,
+		properties => { %{$props} },
+	};
+	return 1;
+}
+
+# Runs every due marker, or with $force_addr every marker of that server's
+# match (and half, when given) at once, so a half's health row and the match
+# aggregation never run ahead of a kill still waiting here.
+sub ktpRetryPendingFragMarkers
+{
+	my ($now, $force_addr, $force_matchid, $force_half) = @_;
+	return 0 if (!@g_ktpPendingFragMarkers);
+	my (@keep, @due);
+	foreach my $pending (@g_ktpPendingFragMarkers) {
+		my $p = $pending->{properties};
+		my $forced = defined($force_addr) && $pending->{addr} eq $force_addr &&
+			$p->{matchid} eq $force_matchid &&
+			(!defined($force_half) || int($p->{half}) == int($force_half));
+		if ($forced || $pending->{due} <= $now) {
+			push @due, $pending;
+		} else {
+			push @keep, $pending;
+		}
+	}
+	@g_ktpPendingFragMarkers = @keep;
+	foreach my $pending (@due) {
+		local $s_addr = $pending->{addr};
+		if (!defined($g_servers{$s_addr})) {
+			ktpRejectCaptureMarker("frag", $pending->{properties}, 1,
+				"frag_context: no matching frag row in the window");
+			&printEvent("KTP_NO_ROW_MATCHED", "frag_context: held marker dropped, its server is gone", 1, 1);
+			next;
+		}
+		ktpApplyFragContextMarker($pending->{actor_identity}, $pending->{victim_identity},
+			$pending->{actor_id}, $pending->{victim_id}, $pending->{weapon},
+			$pending->{properties}, "retry");
+	}
+	return scalar(@due);
+}
+
+sub ktpNoteRoundMark
+{
+	my ($addr, $context, $at, $live) = @_;
+	return if (!defined($context) || !defined($context->{match_id}) ||
+		!defined($at) || $at !~ /^\d+$/);
+	my $key = join("\x1e", $addr, $context->{match_id}, int($context->{half_num} || 0));
+	%g_ktpRoundMarks = ()
+		if (scalar(keys %g_ktpRoundMarks) >= 256 && !defined($g_ktpRoundMarks{$key}));
+	my $marks = ($g_ktpRoundMarks{$key} ||= []);
+	push @{$marks}, { at => int($at), live => ($live ? 1 : 0) };
+	shift @{$marks} while (scalar(@{$marks}) > 64);
+}
+
+# The round state the kill line would have been tagged under. A mark in the
+# kill's own second does not count: the log carries no finer order than that.
+sub ktpRoundLiveAt
+{
+	my ($addr, $matchid, $half, $epoch) = @_;
+	my $live = 1;
+	foreach my $mark (@{$g_ktpRoundMarks{join("\x1e", $addr, $matchid, int($half))} || []}) {
+		last if ($mark->{at} >= $epoch);
+		$live = $mark->{live};
+	}
+	return $live;
+}
+
+# Every death a line reported, whoever it credits: DODX and the engine can name
+# different killers for one death, so the victim alone decides it already died.
+sub ktpNoteDeath
+{
+	my ($server_id, $victim_id, $logged_at) = @_;
+	return if (!$server_id || !$victim_id || !defined($logged_at) || $logged_at !~ /^\d+$/);
+	my $by_victim = ($g_ktpRecentDeaths{$server_id} ||= {});
+	# Kept as long as a rebuilt kill blocks its late line, since a resent marker can come that late.
+	my $horizon = $logged_at - $KTP_FRAG_RECOVERY_GUARD_TTL;
+	if (($g_ktpRecentDeathsSwept{$server_id} || 0) < $horizon) {
+		foreach my $victim (keys %{$by_victim}) {
+			@{$by_victim->{$victim}} = grep { $_ >= $horizon } @{$by_victim->{$victim}};
+			delete $by_victim->{$victim} if (!@{$by_victim->{$victim}});
+		}
+		$g_ktpRecentDeathsSwept{$server_id} = $horizon;
+	}
+	push @{$by_victim->{int($victim_id)}}, int($logged_at);
+}
+
+sub ktpVictimDiedNear
+{
+	my ($server_id, $victim_id, $epoch) = @_;
+	foreach my $at (@{($g_ktpRecentDeaths{$server_id} || {})->{int($victim_id)} || []}) {
+		return 1 if (abs($at - $epoch) <= $KTP_FRAG_RECOVERY_LINE_SLACK);
+	}
+	return 0;
+}
+
+# A match whose end already ran has been aggregated; a kill tagged into it now
+# would never reach its totals, so it lands untagged like a late kill line would.
+sub ktpMatchHasEnded
+{
+	my ($matchid) = @_;
+	return 1 if ($g_ktpEndedMatches{$matchid});
+	my $totals = &doQuery("
+		SELECT match_id FROM ktp_match_stats
+		WHERE match_id = '".quoteSQL($matchid)."'
+		AND half = 0
+		LIMIT 1
+	");
+	return 1 if (!$totals);
+	my ($found) = $totals->fetchrow_array();
+	$totals->finish();
+	return defined($found) ? 1 : 0;
+}
+
+# Returns "" once the kill is stored, else why it was not.
+sub ktpRecoverLostFrag
+{
+	my ($actor_identity, $victim_identity, $actor_id, $victim_id, $weapons, $half, $props) = @_;
+	my $server_id = $g_servers{$s_addr}->{'id'};
+	my $matchid = $props->{matchid};
+	my $sequence = int($props->{sequence} // 0);
+	my $epoch = int($props->{event_epoch});
+	return "no producer sequence" if ($sequence < 1);
+	# The marker's "mortar" is DODX's unresolved weapon slot, not a weapon.
+	return "the marker does not name the weapon" if (!@{$weapons});
+	my $weapon = $weapons->[-1];
+
+	my $key = join("\x1e", $server_id, $matchid, int($half), $sequence);
+	return "already rebuilt" if ($g_ktpRecoveredFragKeys{$key});
+	return "the kill is older than the death memory"
+		if ($epoch - $KTP_FRAG_RECOVERY_LINE_SLACK < ($g_ktpRecentDeathsSwept{$server_id} || 0));
+	return "the victim already has a death logged within ".$KTP_FRAG_RECOVERY_LINE_SLACK." s"
+		if (ktpVictimDiedNear($server_id, $victim_id, $epoch));
+	# A duplicate of a marker that already claimed its row finds nothing to claim either.
+	my $stored = &doQuery("
+		SELECT id FROM hlstats_Events_Frags
+		WHERE producer_match_id = '".quoteSQL($matchid)."'
+		AND producer_half = ".int($half)."
+		AND event_epoch = ".$epoch."
+		AND producer_sequence = ".$sequence."
+		AND serverId = ".int($server_id)."
+		LIMIT 1
+	");
+	return "producer sequence lookup failed" if (!$stored);
+	my ($stored_id) = $stored->fetchrow_array();
+	$stored->finish();
+	return "producer sequence already stored" if (defined($stored_id));
+
+	my $killer = lookupPlayer($s_addr, $actor_identity->{userid}, $actor_identity->{uniqueid});
+	my $victim = lookupPlayer($s_addr, $victim_identity->{userid}, $victim_identity->{uniqueid});
+	return "killer or victim has left the server" if (!$killer || !$victim);
+	return "killer or victim resolves to another player"
+		if ($killer->{playerid} != $actor_id || $victim->{playerid} != $victim_id);
+	return "killer and victim are now on one team" if (&sameTeam($killer->{team}, $victim->{team}));
+
+	my %frag_properties;
+	foreach my $pair (["attacker_position", "k_position"], ["victim_position", "v_position"]) {
+		my $position = $props->{$pair->[1]};
+		$frag_properties{$pair->[0]} = $position
+			if (defined($position) && $position =~ /^-?\d+ -?\d+ -?\d+$/);
+	}
+	my $live = ktpRoundLiveAt($s_addr, $matchid, $half, $epoch);
+	my $ended = ktpMatchHasEnded($matchid);
+	my $current = $g_ktpMatchContext{$s_addr};
+	my %context = (defined($current) && $current->{match_id} eq $matchid)
+		? %{$current} : (match_id => $matchid, players_tracked => {});
+	@context{qw(half half_num round_live)} = (int($half), int($half), $live);
+	my $desc;
+	{
+		local $ev_unixtime = $epoch;
+		local $ev_remotetime = $epoch;
+		local $g_ktpMatchContext{$s_addr} = $ended ? undef : \%context;
+		my $server = $g_servers{$s_addr};
+		local @{$server}{qw(nextkillx nextkilly nextkillz nextkillvicx nextkillvicy nextkillvicz)} =
+			("", "", "", "", "", "");
+		local $server->{nextkillheadshot} = 0;
+		# headshot 0, as on the kill line: the context UPDATE sets it afterwards.
+		$desc = &doEvent_Frag($actor_identity->{userid}, $actor_identity->{uniqueid},
+			$victim_identity->{userid}, $victim_identity->{uniqueid}, $weapon, 0,
+			"", "", "", "", "", "", %frag_properties);
+	}
+	my $queued = grep { $_->{logged_at} == $epoch && !$_->{claimed} && $_->{weapon} eq $weapon }
+		@{$g_ktpRecentFrags{$server_id}{int($actor_id)." ".int($victim_id)} || []};
+	return "the kill handler did not store it: $desc" if (!$queued);
+
+	%g_ktpRecoveredFragKeys = () if (scalar(keys %g_ktpRecoveredFragKeys) >= 4096);
+	$g_ktpRecoveredFragKeys{$key} = 1;
+	push @{$g_ktpRecoveredFrags{$server_id}}, {
+		killer => int($actor_id), victim => int($victim_id), epoch => $epoch,
+		expires => time() + $KTP_FRAG_RECOVERY_GUARD_TTL,
+	};
+	ktpNoteDeath($server_id, $victim_id, $epoch);
+	&printEvent("KTP_FRAG_RECOVERED", "frag_context: kill line never arrived, stored the kill from its marker: match=$matchid half=".int($half)." sequence=$sequence killer=".int($actor_id)." victim=".int($victim_id)." weapon=$weapon event_epoch=$epoch round_live=$live".($ended ? " untagged: the match already ended" : ""), 1, 1);
+	return "";
+}
+
+# A victim cannot die twice inside the slack, so victim and log second name a rebuilt
+# kill; the weapon is left out because the marker can spell it differently.
+sub ktpConsumeRecoveredFrag
+{
+	my ($server_id, $killer_id, $victim_id, $logged_at, $now) = @_;
+	my $list = $g_ktpRecoveredFrags{$server_id};
+	return (undef, undef) if (!$list || !defined($logged_at));
+	@{$list} = grep { $_->{expires} >= $now } @{$list};
+	my ($found, $conflict);
+	for my $i (0 .. $#{$list}) {
+		my $r = $list->[$i];
+		next if ($r->{victim} != int($victim_id) ||
+			abs($logged_at - $r->{epoch}) > $KTP_FRAG_RECOVERY_LINE_SLACK);
+		if ($r->{killer} == int($killer_id)) {
+			$found = splice(@{$list}, $i, 1);
+			last;
+		}
+		$conflict = $r if (!defined($conflict));
+	}
+	if (!defined($found) && defined($conflict)) {
+		@{$list} = grep { $_ != $conflict } @{$list};
+	}
+	delete $g_ktpRecoveredFrags{$server_id} if (!@{$list});
+	return ($found, defined($found) ? undef : $conflict);
+}
+# END KTP FRAG RECOVERY
+
 
 # BEGIN KTP CAPTURE AUTHORIZATION
 # Parse the bare schema-21/22/23 marker shapes with a bounded, exact grammar.
@@ -7085,6 +7398,8 @@ sub doEvent_KTPCaptureHealth
 		if ($p->{event_type} eq "life");
 	ktpDrainPendingDamage($p->{matchid}, $p->{half})
 		if ($p->{event_type} eq "damage");
+	ktpRetryPendingFragMarkers(time(), $s_addr, $p->{matchid}, $p->{half})
+		if ($p->{event_type} eq "frag");
 	my $key = join("\x1e", $s_addr, $p->{matchid}, int($p->{half}));
 	my $manifest = $g_ktpAcceptedCaptureManifests{$key};
 	my $silent_warning = ktpCaptureHealthSilentStreamWarning($p, $manifest);
@@ -9416,6 +9731,9 @@ sub doEvent_KTPMatchEnd
 
 	# KTP: Flush all pending event queues and accumulators before aggregation
 	# With queue size 100, up to 100 kills could be in-memory when match ends
+	ktpRetryPendingFragMarkers(time(), $s_addr, $matchid);
+	%g_ktpEndedMatches = () if (scalar(keys %g_ktpEndedMatches) >= 512);
+	$g_ktpEndedMatches{$matchid} = 1;
 	flushEventTable("Frags");
 	flushEventTable("Teamkills");
 	flushEventTable("Suicides");
