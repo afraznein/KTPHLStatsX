@@ -2946,10 +2946,11 @@ while ($loop = &getLine()) {
 						$victim->{playerid}, $ev_remotetime, time())
 					: (undef, undef);
 				ktpNoteDeath($g_servers{$s_addr}->{'id'}, $victim->{playerid}, $ev_remotetime)
-					if ($victim && !$ktp_rebuilt);
-				&printEvent("KTP_FRAG_RECOVERY_CONFLICT", "frag_context: kill line names killer=".$killer->{playerid}." for victim=".$victim->{playerid}." whose death at event_epoch=".$ktp_conflict->{epoch}." was rebuilt from a marker naming killer=".$ktp_conflict->{killer}."; both kills are now stored", 1, 1)
-					if ($ktp_conflict);
-				if ($ktp_rebuilt) {
+					if ($victim && !$ktp_rebuilt && !$ktp_conflict);
+				if ($ktp_conflict) {
+					$ev_status = "Kill line skipped, its death was rebuilt from a marker naming another killer: ".$killerUniqueId." -> ".$victimUniqueId." with ".$ev_obj_b;
+					&printEvent("KTP_FRAG_RECOVERY_CONFLICT", "frag_context: kill line names killer=".$killer->{playerid}." for victim=".$victim->{playerid}." whose death at event_epoch=".$ktp_conflict->{epoch}." was rebuilt from a marker naming killer=".$ktp_conflict->{killer}."; kept the rebuilt kill, the line is not stored", 1, 1);
+				} elsif ($ktp_rebuilt) {
 					$ev_status = "Kill already stored from its frag_context marker: ".$killerUniqueId." -> ".$victimUniqueId." with ".$ev_obj_b;
 					&printEvent("KTP_FRAG_RECOVERED", "frag_context: late kill line not counted again, its kill was rebuilt from the marker: killer=".$killer->{playerid}." victim=".$victim->{playerid}." weapon=$ev_obj_b event_epoch=".$ktp_rebuilt->{epoch}, 1, 1);
 				} else {
@@ -6181,12 +6182,14 @@ sub ktpNoteDeath
 	my ($server_id, $victim_id, $logged_at) = @_;
 	return if (!$server_id || !$victim_id || !defined($logged_at) || $logged_at !~ /^\d+$/);
 	my $by_victim = ($g_ktpRecentDeaths{$server_id} ||= {});
-	if (($g_ktpRecentDeathsSwept{$server_id} || 0) < $logged_at - 60) {
+	# Kept as long as a rebuilt kill blocks its late line, since a resent marker can come that late.
+	my $horizon = $logged_at - $KTP_FRAG_RECOVERY_GUARD_TTL;
+	if (($g_ktpRecentDeathsSwept{$server_id} || 0) < $horizon) {
 		foreach my $victim (keys %{$by_victim}) {
-			@{$by_victim->{$victim}} = grep { $_ >= $logged_at - 60 } @{$by_victim->{$victim}};
+			@{$by_victim->{$victim}} = grep { $_ >= $horizon } @{$by_victim->{$victim}};
 			delete $by_victim->{$victim} if (!@{$by_victim->{$victim}});
 		}
-		$g_ktpRecentDeathsSwept{$server_id} = $logged_at;
+		$g_ktpRecentDeathsSwept{$server_id} = $horizon;
 	}
 	push @{$by_victim->{int($victim_id)}}, int($logged_at);
 }
@@ -6233,6 +6236,8 @@ sub ktpRecoverLostFrag
 
 	my $key = join("\x1e", $server_id, $matchid, int($half), $sequence);
 	return "already rebuilt" if ($g_ktpRecoveredFragKeys{$key});
+	return "the kill is older than the death memory"
+		if ($epoch - $KTP_FRAG_RECOVERY_LINE_SLACK < ($g_ktpRecentDeathsSwept{$server_id} || 0));
 	return "the victim already has a death logged within ".$KTP_FRAG_RECOVERY_LINE_SLACK." s"
 		if (ktpVictimDiedNear($server_id, $victim_id, $epoch));
 	# A duplicate of a marker that already claimed its row finds nothing to claim either.

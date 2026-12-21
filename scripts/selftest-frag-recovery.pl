@@ -106,7 +106,7 @@ sub L4D { 99 } sub ZPS { 98 } sub FF { 97 } sub TFC { 96 } sub FOF { 95 } sub PV
 $s_addr = '10.0.0.1:27015';
 my $SERVER_ID = 7;
 my $MID = 'recover-TEST';
-my $E = 1_791_000_000;
+my $E = time() - 20;
 
 sub quoteSQL { my ($v) = @_; $v =~ s/\\/\\\\/g; $v =~ s/'/\\'/g; return $v; }
 sub printEvent { push(@logged, join(' ', map { defined($_) ? $_ : '' } @_[0, 1])); return 1; }
@@ -463,6 +463,10 @@ retry(time() + 60);
 kill_line(logged_at => $E + 1, read_at => $E + 50, killer => 'other');
 ok(scalar(grep { /^KTP_FRAG_RECOVERY_CONFLICT .*killer=503 for victim=502.*killer=501/ } @logged),
     'other killer after the rebuild: the conflict is logged under its own tag');
+flushEventTable('Frags');
+is(scalar(@table), 1, 'other killer after the rebuild: the late line is not stored');
+is(player('victim')->{deaths}, 1, 'other killer after the rebuild: the victim dies once');
+is(player('other')->{kills}, 0, 'other killer after the rebuild: the line killer is not credited');
 is(scalar(@{$g_ktpRecoveredFrags{$SERVER_ID} || []}), 0,
     'other killer after the rebuild: the rebuilt entry is spent, so it alarms once');
 
@@ -471,6 +475,41 @@ ktpNoteDeath($SERVER_ID, $PID{victim}, $E);
 marker();
 retry(time() + 60);
 is(scalar(@table), 0, 'a suicide logged in the second of the marker blocks the rebuild');
+
+# A drain at the end of a half rebuilds before the delay, so a late line is likelier.
+reset_world();
+marker();
+ktpRetryPendingFragMarkers(time(), $s_addr, $MID, 1);
+@logged = ();
+kill_line(logged_at => $E, read_at => $E + 9, killer => 'other');
+flushEventTable('Frags');
+is(scalar(@table), 1, 'forced rebuild, then another killer: one row');
+is(player('victim')->{deaths}, 1, 'forced rebuild, then another killer: one death');
+ok(scalar(grep { /^KTP_FRAG_RECOVERY_CONFLICT .*killer=503 for victim=502.*killer=501.*kept the rebuilt kill/ } @logged),
+    'forced rebuild, then another killer: the conflict names both killers');
+kill_line(logged_at => $E + 1, read_at => $E + 10, killer => 'other');
+flushEventTable('Frags');
+is(scalar(@table), 2, 'the conflict is spent: a second such line is stored as usual');
+
+# A resent marker can arrive minutes after the death it describes.
+reset_world();
+my $E7 = time() - 250;
+kill_line(logged_at => $E7, read_at => $E7 + 1, killer => 'other');
+flushEventTable('Frags');
+ktpNoteDeath($SERVER_ID, 999, $E7 + 200);
+marker(epoch => $E7, read_at => $E7 + 200);
+retry(time() + 60);
+flushEventTable('Frags');
+is(scalar(grep { $_->{killerId} == $PID{killer} } @table), 0,
+    'marker resent 200 s after a death to another killer: nothing is rebuilt');
+is(player('victim')->{deaths}, 1, 'marker resent late: the victim still dies once');
+
+reset_world();
+ktpNoteDeath($SERVER_ID, 999, time());
+marker(epoch => time() - 400);
+retry(time() + 60);
+is(scalar(@table), 0, 'a kill older than the death memory is not rebuilt');
+like($logged[-1], qr/not rebuilt: the kill is older than the death memory/, 'and the refusal says why');
 
 # --- a marker for a match whose end has already run ---------------------------
 reset_world();

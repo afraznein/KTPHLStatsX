@@ -21,14 +21,17 @@ Needs a daemon restart with no match live. No migration.
   `$KTP_FRAG_RECOVERY_GUARD_TTL` (300 s) a kill line on the same server with the same killer and
   victim, logged within 2 s of the marker's `event_epoch`, is skipped and logged as
   `KTP_FRAG_RECOVERED ... late kill line not counted again`. A late line for that death that
-  names a different killer (DODX and the engine can credit one death differently) is stored as
-  usual and raises `KTP_FRAG_RECOVERY_CONFLICT` once; nothing is undone.
+  names a different killer (DODX and the engine can credit one death differently) is not stored,
+  so the victim dies once; the rebuilt kill is kept and `KTP_FRAG_RECOVERY_CONFLICT` names both
+  killers.
 - **A victim already dead in that second is never rebuilt.** Every kill line and both suicide
   branches note the victim's death by log second, whoever it credits, and a rebuild is refused
-  when the victim has any death within 2 s of the marker's `event_epoch`.
+  when the victim has any death within 2 s of the marker's `event_epoch`. That memory is kept for
+  `$KTP_FRAG_RECOVERY_GUARD_TTL`, since a resent marker can arrive minutes late, and a marker older
+  than the memory is refused.
 - **A kill for a match whose end already ran is rebuilt untagged**, as a late kill line would
   land, so it cannot sit in a match whose totals are already written. A match counts as ended
-  once `KTP_MATCH_END` has run in this process, or when `ktp_match_stats` already holds its
+  once `KTP_MATCH_END` has run in this process (it runs the match's held markers first, so those keep the tag), or when `ktp_match_stats` already holds its
   totals row (`half = 0`), which also covers a restart. The journal line says so.
 - **Not rebuilt (refused as before, with the reason on `KTP_NO_ROW_MATCHED`):** the marker's weapon
   is `mortar` (DODX's unresolved slot), either player has left or resolves to another player id,
