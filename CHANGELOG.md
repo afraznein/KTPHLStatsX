@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Changed - the shot row accepts rewind flag bit 7
+
+Needs a daemon restart with no match live. No migration: `ktp_shot_events.rw_flags` is
+`TINYINT UNSIGNED`, which holds 0-255.
+
+- `rw_flags` 0-255 is stored; it was 0-127. The engine sets bit 7 (128) while `sv_unlag_percmd` is
+  on, and the old limit would have stored flags, depth, want and frame gap NULL for every such shot.
+  A value over 255 still voids the whole group.
+- **Deploy this before the dodx that passes bit 7.** Today's dodx masks the bit off, so nothing
+  changes until then. The cvar defaults to 0.
+- Split any figure that spans both settings of the cvar on `rw_flags & 128`. A 0 there also means a
+  dodx that masked the bit, so do not read it as "off" for halves before that module.
+
 ### Fixed - a kill whose log line was lost is rebuilt from its frag_context marker
 
 Needs a daemon restart with no match live. No migration.

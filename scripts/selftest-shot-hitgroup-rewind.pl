@@ -203,8 +203,17 @@ is(group($row), '1,NULL,NULL,NULL', 'rw_flags -1 stores the rw group NULL, hitgr
 is(group($row), '1,0,NULL,NULL', 'bit0 clear keeps the flags (0 is real) and stores depth/want NULL');
 ($row) = shot_row(%HIT, rw_flags => 6, rw_depth => 300, rw_want => 412);
 is(group($row), '1,6,NULL,NULL', 'depth/want are NULL whenever bit0 is clear, even if sent');
+($row) = shot_row(%HIT, rw_flags => 127);
+is(group($row), '1,127,300,412', 'the seven original bits are stored as sent');
+($row) = shot_row(%HIT, rw_flags => 135);
+is(group($row), '1,135,300,412', 'bit7 (sv_unlag_percmd on) is stored beside the others');
 ($row) = shot_row(%HIT, rw_flags => 128);
-is(group($row), '1,NULL,NULL,NULL', 'rw_flags outside 0-127 voids the whole rw group');
+is(group($row), '1,128,NULL,NULL', 'bit7 without bit0 keeps the flags, depth/want NULL');
+($row) = shot_row(%HIT, rw_flags => 255);
+is(group($row), '1,255,300,412', 'rw_flags 255 (the column ceiling) is stored');
+($row) = shot_row(%HIT, rw_flags => 256, frame_gap => 667);
+is(group($row), '1,NULL,NULL,NULL', 'rw_flags outside 0-255 voids the whole rw group');
+is($row->{frame_gap}, 'NULL', 'and the frame gap that rides it');
 ($row) = shot_row(%HIT, rw_flags => 'x7');
 is(group($row), '1,NULL,NULL,NULL', 'non-integer rw_flags voids the whole rw group');
 ($row) = shot_row(%HIT, rw_flags => 1, rw_depth => 0, rw_want => 0);
