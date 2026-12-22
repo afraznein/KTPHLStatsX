@@ -187,9 +187,25 @@ There's no compile step — this is interpreted Perl. Path is:
 2. `deploy.ps1` copies `scripts/*.pl`, `*.plib`, `sql/*.sql`, and docs into
    the local staging tree `N:\Nein_\KTP DoD Server\hlstatsx` — this is a
    local staging copy, **not** a push to the data server.
-3. Push the changed files to `/opt/hlstatsx/scripts/` on the data server
-   (`<DATA_SERVER_IP>`) via SFTP/paramiko — see the SSH pattern in the root
-   `CLAUDE.md`, which resolves the placeholder.
+3. Install each changed file on the data server (`<DATA_SERVER_IP>`) with
+   `ktp-install`. Never SFTP straight over `/opt/hlstatsx/scripts/`: that leaves
+   no deploy-manifest row, and `ktp-install --report` then calls the file
+   `DRIFT`. Take the commit and md5 in a checkout, push those bytes to a staging
+   path on the box (the SSH pattern is in the root `CLAUDE.md`, which resolves the
+   placeholder), then run `ktp-install` there as root:
+   ```bash
+   git rev-parse origin/main                                # full sha, in a checkout
+   git show origin/main:scripts/HLstats.plib | md5sum       # the blob's md5
+
+   md5sum /opt/hlstatsx/scripts/HLstats.plib                # on the box: installed now
+   ktp-install --file /root/stage/HLstats.plib --source-repo KTPHLStatsX \
+               --commit <full 40-hex sha> --src scripts/HLstats.plib \
+               --blob-md5 <the blob's md5> --dest /opt/hlstatsx/scripts/HLstats.plib \
+               --expect-md5 <md5 installed now, or - for a new file>
+   ```
+   It refuses if the staged bytes are not the commit's or the installed file is
+   not the one you last saw, and it backs up the outgoing copy. It restarts
+   nothing. Install only after step 4 when the change needs a migration.
 4. Apply any new `sql/*.sql` migration against the `hlstatsx` database
    *before* the daemon that writes to it. Schema ahead of code is inert; code
    ahead of schema loses data silently, because a write to a column or table
