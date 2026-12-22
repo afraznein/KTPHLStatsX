@@ -23,7 +23,8 @@ Needs a daemon restart with no match live. No migration.
   `KTP_FRAG_RECOVERED ... late kill line not counted again`. A late line for that death that
   names a different killer (DODX and the engine can credit one death differently) is not stored,
   so the victim dies once; the rebuilt kill is kept and `KTP_FRAG_RECOVERY_CONFLICT` names both
-  killers.
+  killers. The guard stays after the first late line, so a second UDP copy of that line is skipped
+  too. Its 300 s are counted in the game host's log time.
 - **A victim already dead in that second is never rebuilt.** Every kill line and both suicide
   branches note the victim's death by log second, whoever it credits, and a rebuild is refused
   when the victim has any death within 2 s of the marker's `event_epoch`. That memory is kept for

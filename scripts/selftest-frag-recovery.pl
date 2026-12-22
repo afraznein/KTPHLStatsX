@@ -467,8 +467,6 @@ flushEventTable('Frags');
 is(scalar(@table), 1, 'other killer after the rebuild: the late line is not stored');
 is(player('victim')->{deaths}, 1, 'other killer after the rebuild: the victim dies once');
 is(player('other')->{kills}, 0, 'other killer after the rebuild: the line killer is not credited');
-is(scalar(@{$g_ktpRecoveredFrags{$SERVER_ID} || []}), 0,
-    'other killer after the rebuild: the rebuilt entry is spent, so it alarms once');
 
 reset_world();
 ktpNoteDeath($SERVER_ID, $PID{victim}, $E);
@@ -489,7 +487,29 @@ ok(scalar(grep { /^KTP_FRAG_RECOVERY_CONFLICT .*killer=503 for victim=502.*kille
     'forced rebuild, then another killer: the conflict names both killers');
 kill_line(logged_at => $E + 1, read_at => $E + 10, killer => 'other');
 flushEventTable('Frags');
-is(scalar(@table), 2, 'the conflict is spent: a second such line is stored as usual');
+is(scalar(@table), 2, 'the conflict is spent: a different second line is stored as usual');
+
+# UDP can deliver one late line twice.
+for my $who (qw(killer other)) {
+    reset_world();
+    marker();
+    retry(time() + 60);
+    kill_line(logged_at => $E, read_at => $E + 15, killer => $who) for (1 .. 2);
+    flushEventTable('Frags');
+    is(scalar(@table), 1, "late line delivered twice, naming $who: still one row");
+    is(player('victim')->{deaths}, 1, "late line delivered twice, naming $who: one death");
+    is(player('killer')->{kills} + player('other')->{kills}, 1,
+        "late line delivered twice, naming $who: one kill credited");
+}
+
+# The guard's age is counted on the game host's clock, like the death memory's.
+reset_world();
+marker();
+retry(time() + 60);
+kill_line(logged_at => $E + 299, read_at => $E + 299, killer => 'other');
+is(scalar(@{$g_ktpRecoveredFrags{$SERVER_ID} || []}), 1, 'guard kept while the log is inside its lifetime');
+kill_line(logged_at => $E + 301, read_at => $E + 301, killer => 'other');
+is(scalar(@{$g_ktpRecoveredFrags{$SERVER_ID} || []}), 0, 'guard dropped once the log has moved past it');
 
 # A resent marker can arrive minutes after the death it describes.
 reset_world();

@@ -2943,7 +2943,7 @@ while ($loop = &getLine()) {
 
 				my ($ktp_rebuilt, $ktp_conflict) = ($killer && $victim)
 					? ktpConsumeRecoveredFrag($g_servers{$s_addr}->{'id'}, $killer->{playerid},
-						$victim->{playerid}, $ev_remotetime, time())
+						$victim->{playerid}, $ev_remotetime)
 					: (undef, undef);
 				ktpNoteDeath($g_servers{$s_addr}->{'id'}, $victim->{playerid}, $ev_remotetime)
 					if ($victim && !$ktp_rebuilt && !$ktp_conflict);
@@ -6086,7 +6086,7 @@ sub ktpApplyFragContextMarker
 # rebuilt from the marker and run through doEvent_Frag, the same handler the
 # kill line uses, so skill, streaks, counters and match tagging all apply.
 our @g_ktpPendingFragMarkers;
-our %g_ktpRecoveredFrags;      # serverId -> [ { killer, victim, epoch, expires } ]
+our %g_ktpRecoveredFrags;      # serverId -> [ { killer, victim, epoch, line } ]
 our %g_ktpRecoveredFragKeys;   # serverId/match/half/sequence -> 1
 our %g_ktpRoundMarks;          # addr/match/half -> [ { at, live } ] in host-clock order
 our %g_ktpRecentDeaths;        # serverId -> victim playerId -> [ logged second ]
@@ -6296,7 +6296,6 @@ sub ktpRecoverLostFrag
 	$g_ktpRecoveredFragKeys{$key} = 1;
 	push @{$g_ktpRecoveredFrags{$server_id}}, {
 		killer => int($actor_id), victim => int($victim_id), epoch => $epoch,
-		expires => time() + $KTP_FRAG_RECOVERY_GUARD_TTL,
 	};
 	ktpNoteDeath($server_id, $victim_id, $epoch);
 	&printEvent("KTP_FRAG_RECOVERED", "frag_context: kill line never arrived, stored the kill from its marker: match=$matchid half=".int($half)." sequence=$sequence killer=".int($actor_id)." victim=".int($victim_id)." weapon=$weapon event_epoch=$epoch round_live=$live".($ended ? " untagged: the match already ended" : ""), 1, 1);
@@ -6305,26 +6304,27 @@ sub ktpRecoverLostFrag
 
 # A victim cannot die twice inside the slack, so victim and log second name a rebuilt
 # kill; the weapon is left out because the marker can spell it differently.
+# The entry outlives its late line, so a second UDP copy of that line is caught too.
 sub ktpConsumeRecoveredFrag
 {
-	my ($server_id, $killer_id, $victim_id, $logged_at, $now) = @_;
+	my ($server_id, $killer_id, $victim_id, $logged_at) = @_;
 	my $list = $g_ktpRecoveredFrags{$server_id};
 	return (undef, undef) if (!$list || !defined($logged_at));
-	@{$list} = grep { $_->{expires} >= $now } @{$list};
+	@{$list} = grep { $_->{epoch} >= $logged_at - $KTP_FRAG_RECOVERY_GUARD_TTL } @{$list};
+	my $line = int($killer_id)." ".int($logged_at);
 	my ($found, $conflict);
-	for my $i (0 .. $#{$list}) {
-		my $r = $list->[$i];
+	foreach my $r (@{$list}) {
 		next if ($r->{victim} != int($victim_id) ||
 			abs($logged_at - $r->{epoch}) > $KTP_FRAG_RECOVERY_LINE_SLACK);
+		next if (defined($r->{line}) && $r->{line} ne $line);
 		if ($r->{killer} == int($killer_id)) {
-			$found = splice(@{$list}, $i, 1);
+			$found = $r;
 			last;
 		}
 		$conflict = $r if (!defined($conflict));
 	}
-	if (!defined($found) && defined($conflict)) {
-		@{$list} = grep { $_ != $conflict } @{$list};
-	}
+	my $claimed = $found // $conflict;
+	$claimed->{line} = $line if (defined($claimed));
 	delete $g_ktpRecoveredFrags{$server_id} if (!@{$list});
 	return ($found, defined($found) ? undef : $conflict);
 }
