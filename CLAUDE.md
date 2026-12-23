@@ -1863,6 +1863,12 @@ was about. If a future code appears not to resolve, re-derive against the restar
 same way — compare event rows *before* the restart against rows after — rather than assuming
 a restart is the remedy.
 
+## A lost kill line cannot be re-sent — the `frag_context` marker rebuilds the kill
+
+The engine's `killed` line has no sequence number, so a lost one opens no gap and a re-send cannot repair it.
+The kill's `frag_context` marker is sequenced: when it finds no frag row, the daemon holds it briefly and then
+rebuilds the kill from it (`ktpRecoverLostFrag`, logged as `KTP_FRAG_RECOVERED`), or logs why it refused.
+
 ## A hand-signal press with a NULL `match_id` is stored, and the migration-048 verify query cannot see it
 
 `signal_*` presses (migration 048) are written to `hlstats_Events_PlayerActions` even when the
