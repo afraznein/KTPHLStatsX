@@ -8015,9 +8015,9 @@ sub doEvent_KTPShot
 		&& int($hitgroup) <= 99) ? int($hitgroup) : "NULL";
 	# The rewind group cannot share $has_target: a miss has no target state but
 	# does have a rewind record, and misses are half of what it is for. A flags
-	# value outside 0-127 voids the whole group rather than any one field of it.
+	# value outside 0-255 voids the whole group rather than any one field of it.
 	# depth and want exist only once lag compensation was attempted (bit0).
-	my $has_rw = (defined($rw_flags) && $rw_flags =~ /^\d+$/ && int($rw_flags) <= 127);
+	my $has_rw = (defined($rw_flags) && $rw_flags =~ /^\d+$/ && int($rw_flags) <= 255);
 	my $wire_rw_flags = $has_rw ? int($rw_flags) : "NULL";
 	my $wire_rw = sub {
 		my ($v) = @_;
