@@ -2,7 +2,7 @@
 -- KTP HLStatsX Migration 058: shot-row frame_gap, how late the server frame that
 -- ran the shot's command was (stats_logging 1.40.0).
 --
--- STATUS: proposed, not applied.
+-- STATUS: APPLIED to production 2026-12-09.
 --
 -- Apply once as: sudo mysql hlstatsx < migrate_058_shot_frame_gap.sql
 -- Idempotent: the column is added only when information_schema says it is

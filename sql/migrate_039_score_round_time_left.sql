@@ -1,7 +1,7 @@
 -- ENGINE: mysql (hlstatsx on the data server -- NOT the Supabase editor)
 -- KTP HLStatsX Migration 039: ktp_score_events.round_time_left (schema 25).
 --
--- STATUS: proposed, not applied.
+-- STATUS: APPLIED to production 2026-09-29.
 --
 -- Apply once as: sudo mysql hlstatsx < migrate_039_score_round_time_left.sql
 -- Idempotent: the column is added only when information_schema says it is

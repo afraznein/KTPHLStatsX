@@ -1,7 +1,7 @@
 -- ENGINE: mysql (hlstatsx on the data server -- NOT the Supabase editor)
 -- KTP HLStatsX Migration 055: dedup guard on ktp_damage_events.
 --
--- STATUS: proposed, not applied.
+-- STATUS: APPLIED to production 2026-12-02.
 --
 -- Apply once as: sudo mysql hlstatsx < migrate_055_damage_events_dedup.sql
 -- Idempotent: every step is skipped once uniq_damage_producer_sequence exists.

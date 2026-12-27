@@ -2,7 +2,7 @@
 -- KTP HLStatsX Migration 041: shot-row hitgroup and per-shot rewind (schema 26),
 -- plus the sv_maxunlag in force on each capture manifest.
 --
--- STATUS: proposed, not applied.
+-- STATUS: APPLIED to production 2026-10-04.
 --
 -- Apply once as: sudo mysql hlstatsx < migrate_041_shot_hitgroup_rewind.sql
 -- Idempotent: every column is added only when information_schema says it is

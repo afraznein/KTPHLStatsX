@@ -7,7 +7,7 @@
 -- Apply once as: sudo mysql hlstatsx < migrate_037_matches_half_not_null.sql
 -- Post-apply: 2_migrate_037_matches_half_not_null_VERIFY.sql, in the ROOT
 --   migration queue. The VERIFY file stays OUT of this directory.
--- STATUS: staged, not applied. The queue copy carries the same bytes.
+-- STATUS: APPLIED to production 2026-09-29.
 --
 -- DEPLOY ORDER: ANY. There is no daemon change and no API change. half keeps
 -- its type, its default and its meaning, the only writer already emits an

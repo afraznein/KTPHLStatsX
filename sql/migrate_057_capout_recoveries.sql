@@ -2,7 +2,7 @@
 -- KTP HLStatsX Migration 057: ktp_capout_recoveries, the record of every final
 -- score KTPScoreTracker changed (or tried to change) at timelimit.
 --
--- STATUS: proposed, not applied.
+-- STATUS: APPLIED to production 2026-12-07.
 --
 -- Apply once as: sudo mysql hlstatsx < migrate_057_capout_recoveries.sql
 -- Idempotent: CREATE TABLE IF NOT EXISTS, so a second run is a no-op.

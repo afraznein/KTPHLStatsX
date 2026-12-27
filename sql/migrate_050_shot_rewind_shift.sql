@@ -2,7 +2,7 @@
 -- KTP HLStatsX Migration 050: shot-row tgt_shift, how far the shooter's rewind
 -- moved the victim from where the victim really was (stats_logging 1.34.0).
 --
--- STATUS: proposed, not applied.
+-- STATUS: APPLIED to production 2026-11-03.
 --
 -- Apply once as: sudo mysql hlstatsx < migrate_050_shot_rewind_shift.sql
 -- Idempotent: the column is added only when information_schema says it is

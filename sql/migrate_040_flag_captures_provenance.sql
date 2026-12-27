@@ -1,7 +1,7 @@
 -- ENGINE: mysql (hlstatsx on the data server -- NOT the Supabase editor)
 -- KTP HLStatsX Migration 040: ktp_flag_captures provenance + source pointer.
 --
--- STATUS: proposed, not applied.
+-- STATUS: APPLIED to production 2026-10-04.
 --
 -- Apply once as: sudo mysql hlstatsx < migrate_040_flag_captures_provenance.sql
 -- Idempotent: each column and the index are added only when information_schema
