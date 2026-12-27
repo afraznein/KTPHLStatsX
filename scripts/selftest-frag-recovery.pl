@@ -65,6 +65,10 @@ my $shipped = join("\n",
     sub_of($source, 'ktpLinkSeqOrNull'),
     sub_of($source, 'ktpNumOrNull'),
     sub_of($handlers, 'doEvent_Frag'),
+    # The boundary handlers decide what "this match has ended" means, so they run too.
+    (map { sub_of($source, $_) } qw(parseHalfNumber ktpMatchEndStatus ktpDamageExpr
+        ktpBoundaryTimeSql ktpBoundaryEndSql ktpReopenReplayedHalfInterval
+        doEvent_KTPMatchStart doEvent_KTPHalfEnd doEvent_KTPMatchEnd)),
 );
 
 # The kill-line branch's own text, from the double-count guard to its doEvent_Frag.
@@ -87,7 +91,9 @@ our (%g_servers, %g_ktpMatchContext, %g_ktpRecentFrags, %g_ktpRecentFragsSwept,
      %g_maps_accum, @logged, @rejected, @table, $next_id, $player_minkills);
 our ($g_player_minkills) = (0);
 our (@g_ktpPendingFragMarkers, %g_ktpRecoveredFrags, %g_ktpRecoveredFragKeys, %g_ktpRoundMarks,
-     %g_ktpRecentDeaths, %g_ktpRecentDeathsSwept, %g_ktpEndedMatches, %match_totals);
+     %g_ktpRecentDeaths, %g_ktpRecentDeathsSwept, %match_totals, @match_rows,
+     %g_ktpScoreAccum, %g_ktpLastBoundaryAt, %g_ktpContextRebuildDone);
+our $KTP_REPLAY_REOPEN_MAX_AGE = 21600;
 
 sub L4D { 99 } sub ZPS { 98 } sub FF { 97 } sub TFC { 96 } sub FOF { 95 } sub PVKII { 94 } sub TF { 93 }
 
@@ -121,6 +127,10 @@ sub calcSkill { my ($mode, $ks, $kk, $vs) = @_; return ($ks + 5, $vs - 5); }
 sub ktpTrackMatchPlayer { return 1; }
 sub doEvent_PlayerAction { return ''; }
 sub doEvent_Chat { return ''; }
+sub printAlarm { return 1; }
+sub flushAccumulators { return; }
+sub ktpPersistMatchScores { return 0; }
+sub ktpValidMapName { return $_[0]; }
 sub ktpResolveValidatedProducerEventContext {
     my ($matchid, $half) = @_;
     return ($half, 'dod_anzio', '', 'stub') if (defined($matchid) && $matchid eq $MID);
@@ -185,8 +195,48 @@ sub ordered {
     die "unknown ORDER BY: $order";
 }
 
+# ktp_matches, unique on match and half. A stored time is only set or unset here.
+sub match_rows_where {
+    my ($sql) = @_;
+    my @rows = @match_rows;
+    my ($rest) = ($sql =~ /\bWHERE\b(.*)/s);
+    while ($rest =~ s/\b(match_id|server_id|half) = '?([\w.:-]+)'?//) {
+        my ($col, $v) = ($1, $2);
+        @rows = grep { $_->{$col} eq $v } @rows;
+    }
+    while ($rest =~ s/\b(end_time|end_status) IS (NOT )?NULL//) {
+        my ($col, $not) = ($1, $2);
+        @rows = grep { $not ? defined($_->{$col}) : !defined($_->{$col}) } @rows;
+    }
+    $rest =~ s/ORDER BY (?:half|start_time DESC)|LIMIT 1|\bAND\b|\s+//g;
+    die "match clause not understood: '$rest' in [$sql]" if ($rest ne '');
+    return @rows;
+}
+
+sub write_match_tables {
+    my ($sql) = @_;
+    if ($sql =~ /INSERT INTO ktp_matches .*?VALUES \('([^']*)', (\d+), '[^']*', (\d+),/s) {
+        my ($mid, $server, $half) = ($1, $2, $3);
+        push(@match_rows, { match_id => $mid, server_id => $server, half => $half,
+            end_time => undef, end_status => undef })
+            if (!grep { $_->{match_id} eq $mid && $_->{half} == $half } @match_rows);
+        return 1;
+    }
+    if ($sql =~ /INSERT INTO ktp_match_stats/) {
+        $match_totals{$1} = 1 if ($sql =~ /SELECT match_id, player_id, 0,.*WHERE match_id = '([^']*)'/s);
+        return 1;
+    }
+    my ($col, $value) = ($sql =~ /UPDATE ktp_matches\s+SET (end_time|end_status) = (.*?)\s+WHERE/s)
+        or die "unexpected write: $sql";
+    $value = $value eq 'NULL' ? undef : $value =~ /^'(.*)'$/ ? $1 : 'set';
+    my @rows = match_rows_where($sql);
+    $_->{$col} = $value foreach (@rows);
+    return scalar(@rows) || '0E0';
+}
+
 sub execNonQuery {
     my ($sql) = @_;
+    return write_match_tables($sql) if ($sql =~ /\bktp_match(?:es|_stats)\b/);
     my ($set, $where, $order) = ($sql =~
         /UPDATE hlstats_Events_Frags\s+SET(.*?)WHERE(.*?)ORDER BY\s+(.*?)\s+LIMIT 1/s)
         or die "unexpected write: $sql";
@@ -205,12 +255,26 @@ sub execNonQuery {
     package FakeSth;
     sub new { my ($c, @r) = @_; return bless { rows => [@r] }, $c; }
     sub fetchrow_array { my ($s) = @_; my $r = shift(@{$s->{rows}}); return defined($r) ? ($r) : (); }
+    sub fetchrow_hashref { my ($s) = @_; return shift(@{$s->{rows}}); }
     sub finish { 1 }
 }
 sub doQuery {
     my ($sql) = @_;
+    # Answered so that judging the end by the match's total fails below, not dies here.
     if ($sql =~ /FROM ktp_match_stats\s+WHERE match_id = '([^']*)'\s+AND half = 0\s+LIMIT 1/s) {
         return FakeSth->new($match_totals{$1} ? $1 : ());
+    }
+    return FakeSth->new() if ($sql =~ /FROM ktp_damage_events/);
+    if ($sql =~ /SELECT COALESCE\(end_status, ''\) AS end_status FROM ktp_matches/) {
+        return FakeSth->new(map { $_->{end_status} // '' } match_rows_where($sql));
+    }
+    if ($sql =~ /SELECT (?:DISTINCT )?half FROM ktp_matches/) {
+        return FakeSth->new(map { { half => $_->{half} } }
+            sort { $a->{half} <=> $b->{half} } match_rows_where($sql));
+    }
+    if ($sql =~ /UNIX_TIMESTAMP\(end_time\) AS end_epoch/) {
+        return FakeSth->new(map { { map_name => 'dod_anzio', start_epoch => $E - 600,
+            end_epoch => $E - 60, now_epoch => $E } } match_rows_where($sql));
     }
     my ($where) = ($sql =~ /FROM hlstats_Events_Frags\s+WHERE(.*?)LIMIT 1/s)
         or die "unexpected SELECT: $sql";
@@ -231,7 +295,9 @@ sub reset_world {
     %g_ktpRecentFrags = (); %g_ktpRecentFragsSwept = ();
     @g_ktpPendingFragMarkers = (); %g_ktpRecoveredFrags = (); %g_ktpRecoveredFragKeys = ();
     %g_ktpRoundMarks = ();
-    %g_ktpRecentDeaths = (); %g_ktpRecentDeathsSwept = (); %g_ktpEndedMatches = (); %match_totals = ();
+    %g_ktpRecentDeaths = (); %g_ktpRecentDeathsSwept = (); %match_totals = ();
+    @match_rows = ({ match_id => $MID, server_id => $SERVER_ID, half => 1,
+        end_time => undef, end_status => undef });
     $g_stdin = 0;
     $g_event_queue_size = 1_000_000;
     %g_eventtable_data = (Frags => { nullallowed => 0, queue => [] });
@@ -264,7 +330,7 @@ sub marker_props {
         k_clip => 5, k_ammo => 40, v_clip => 8, v_ammo => 24, is_last_flag_defense => 0,
         k_yaw => '10.0', k_pitch => '1.0', v_yaw => '20.0', v_pitch => '2.0',
         k_position => '100 200 300', v_position => '110 210 310',
-        matchid => $MID, half => 1, game_time => '123.45',
+        matchid => $MID, half => $o{half} // 1, game_time => '123.45',
         event_epoch => $o{epoch} // $E, sequence => $o{sequence} // 224,
     };
 }
@@ -531,22 +597,100 @@ retry(time() + 60);
 is(scalar(@table), 0, 'a kill older than the death memory is not rebuilt');
 like($logged[-1], qr/not rebuilt: the kill is older than the death memory/, 'and the refusal says why');
 
-# --- a marker for a match whose end has already run ---------------------------
-reset_world();
-delete $g_ktpMatchContext{$s_addr};
-$g_ktpEndedMatches{$MID} = 1;
-marker();
-retry(time() + 60);
-is(scalar(@table), 1, 'after KTP_MATCH_END: the kill is still rebuilt');
-is($table[0]{match_id}, 'NULL', 'after KTP_MATCH_END: it lands untagged, like a late kill line');
+# --- which match end counts: driven through the shipped boundary handlers -------
+my $A = $s_addr;
+my $B = '10.0.0.2:27015';
+my $B_ID = 8;
+
+# No match yet, and a second server the same players can move to.
+sub two_servers {
+    reset_world();
+    $s_addr = $A;
+    @match_rows = (); %g_ktpMatchContext = ();
+    %g_ktpLastBoundaryAt = (); %g_ktpContextRebuildDone = ();
+    my %players = map { $_ => bless({ %{$g_servers{$A}{srv_players}{$_}} }, 'FakePlayer') }
+        keys %{$g_servers{$A}{srv_players}};
+    $g_servers{$B} = bless({ %{$g_servers{$A}}, id => $B_ID, srv_players => \%players }, 'FakeServer');
+}
+sub on { my ($addr, $code) = @_; local $s_addr = $addr; return $code->(); }
+sub start_half { my ($addr, $half) = @_; on($addr, sub { doEvent_KTPMatchStart($MID, 'dod_anzio', $half, 2) }); }
+sub end_half { my ($addr, $half) = @_; on($addr, sub { doEvent_KTPHalfEnd($MID, 'dod_anzio', $half) }); }
+sub end_match { my ($addr, $status) = @_; on($addr, sub { doEvent_KTPMatchEnd($MID, 'dod_anzio', $status) }); }
+
+# What a daemon restart forgets. The database rows stay.
+sub restart_daemon {
+    %g_ktpMatchContext = (); %g_ktpRecoveredFragKeys = ();
+    %g_ktpRoundMarks = (); %g_ktpContextRebuildDone = ();
+}
+
+# The match one lost kill is stored under when its marker is read now.
+sub tag_of_lost_kill {
+    my ($addr, $half) = @_;
+    @table = (); %g_ktpRecentDeaths = (); %g_ktpRecoveredFrags = (); %g_ktpRecoveredFragKeys = ();
+    %g_ktpRecentFrags = (); @logged = ();
+    on($addr, sub { marker(half => $half) });
+    retry(time() + 60);
+    return scalar(@table) == 1 ? $table[0]{match_id} : scalar(@table) . ' rows';
+}
+
+two_servers();
+start_half($A, '1st half');
+is(tag_of_lost_kill($A, 1), $MID, 'one server: a kill in a live half is tagged');
+end_half($A, '1st half');
+start_half($A, '2nd half');
+end_half($A, '2nd half');
+is(tag_of_lost_kill($A, 2), $MID, 'one server: tagged between the half end and the match end');
+end_match($A, undef);
+is(tag_of_lost_kill($A, 2), 'NULL', 'after KTP_MATCH_END: it lands untagged, like a late kill line');
 is($table[0]{producer_match_id}, $MID, 'after KTP_MATCH_END: the producer columns still name the match');
 like((grep { /^KTP_FRAG_RECOVERED / } @logged)[0] // '', qr/untagged: the match already ended/,
     'after KTP_MATCH_END: the journal says why it is untagged');
+restart_daemon();
+is(tag_of_lost_kill($A, 2), 'NULL', 'after KTP_MATCH_END and a daemon restart: untagged too');
 
-reset_world();
-$match_totals{$MID} = 1;
-marker();
-retry(time() + 60);
-is($table[0]{match_id}, 'NULL', 'totals already written (after a restart): untagged too');
+two_servers();
+start_half($A, '1st half');
+end_match($A, 'relocated');
+ok($match_totals{$MID}, 'control: the first server already wrote the match a total');
+start_half($B, '2nd half');
+is(tag_of_lost_kill($B, 2), $MID, 'moved match: a kill in the half the second server is playing is tagged');
+is(tag_of_lost_kill($A, 1), 'NULL', 'moved match: a late kill from the first server, already aggregated, is not');
+restart_daemon();
+is(tag_of_lost_kill($B, 2), $MID, 'moved match: still tagged when the daemon restarted during that half');
+end_half($B, '2nd half');
+is(tag_of_lost_kill($B, 2), $MID, 'moved match: tagged between the second server\'s half end and match end');
+end_match($B, 'completed');
+is(tag_of_lost_kill($B, 2), 'NULL', 'moved match: untagged once the second server ended it');
+
+two_servers();
+start_half($A, '1st half');
+end_match($A, 'relocated');
+restart_daemon();
+start_half($B, '2nd half');
+is(tag_of_lost_kill($B, 2), $MID, 'moved match: a restart between the halves changes nothing');
+
+two_servers();
+start_half($A, '2nd half');
+end_match($A, 'completed');
+start_half($A, 'OT1');
+is(tag_of_lost_kill($A, 3), $MID, 'overtime under the same id after a match end: its kills are tagged');
+end_match($A, 'completed');
+is(tag_of_lost_kill($A, 3), 'NULL', 'overtime: untagged once it has ended too');
+
+two_servers();
+start_half($A, '1st half');
+end_match($A, 'cancelled');
+is(tag_of_lost_kill($A, 1), 'NULL', 'repeated id: the cancelled run has ended');
+start_half($A, '1st half');
+is(tag_of_lost_kill($A, 1), $MID, 'repeated id: the same half starting again is live');
+end_half($A, '1st half');
+is(tag_of_lost_kill($A, 1), $MID, 'repeated id: and stays so until its own match end');
+end_match($A, 'completed');
+is(tag_of_lost_kill($A, 1), 'NULL', 'repeated id: which ends it');
+
+two_servers();
+start_half($A, '1st half');
+$match_rows[0]{end_status} = 'expired';
+is(tag_of_lost_kill($A, 1), $MID, 'an expired half was never aggregated, so its kill is tagged');
 
 done_testing();

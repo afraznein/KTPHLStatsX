@@ -6091,7 +6091,6 @@ our %g_ktpRecoveredFragKeys;   # serverId/match/half/sequence -> 1
 our %g_ktpRoundMarks;          # addr/match/half -> [ { at, live } ] in host-clock order
 our %g_ktpRecentDeaths;        # serverId -> victim playerId -> [ logged second ]
 our %g_ktpRecentDeathsSwept;   # serverId -> newest second swept against
-our %g_ktpEndedMatches;        # match id -> 1 once KTP_MATCH_END has run for it
 
 sub ktpFragContextResult
 {
@@ -6203,22 +6202,24 @@ sub ktpVictimDiedNear
 	return 0;
 }
 
-# A match whose end already ran has been aggregated; a kill tagged into it now
-# would never reach its totals, so it lands untagged like a late kill line would.
-sub ktpMatchHasEnded
+# A half whose KTP_MATCH_END already ran is aggregated, so a kill tagged into it
+# now would miss its totals. Ask per server: a match moved between halves has
+# ended, and has a total, on the first server while the second still plays it.
+sub ktpHalfHasEnded
 {
-	my ($matchid) = @_;
-	return 1 if ($g_ktpEndedMatches{$matchid});
-	my $totals = &doQuery("
-		SELECT match_id FROM ktp_match_stats
+	my ($matchid, $server_id, $half) = @_;
+	my $result = &doQuery("
+		SELECT COALESCE(end_status, '') AS end_status FROM ktp_matches
 		WHERE match_id = '".quoteSQL($matchid)."'
-		AND half = 0
+		AND server_id = ".int($server_id)."
+		AND half = ".int($half)."
 		LIMIT 1
 	");
-	return 1 if (!$totals);
-	my ($found) = $totals->fetchrow_array();
-	$totals->finish();
-	return defined($found) ? 1 : 0;
+	return 1 if (!$result);
+	my ($status) = $result->fetchrow_array();
+	$result->finish();
+	# 'expired' is this daemon's own guess that the end was lost, not an end.
+	return (defined($status) && ($status eq "" || $status eq "expired")) ? 0 : 1;
 }
 
 # Returns "" once the kill is stored, else why it was not.
@@ -6269,7 +6270,7 @@ sub ktpRecoverLostFrag
 			if (defined($position) && $position =~ /^-?\d+ -?\d+ -?\d+$/);
 	}
 	my $live = ktpRoundLiveAt($s_addr, $matchid, $half, $epoch);
-	my $ended = ktpMatchHasEnded($matchid);
+	my $ended = ktpHalfHasEnded($matchid, $server_id, $half);
 	my $current = $g_ktpMatchContext{$s_addr};
 	my %context = (defined($current) && $current->{match_id} eq $matchid)
 		? %{$current} : (match_id => $matchid, players_tracked => {});
@@ -9195,6 +9196,16 @@ sub ktpReopenReplayedHalfInterval
 	");
 	return "reopen failed" if (!defined($rv) || $rv < 1);
 
+	# Its own statement, so a database without the column still reopens the half.
+	&execNonQuery("
+		UPDATE ktp_matches
+		SET end_status = NULL
+		WHERE server_id = ".int($server_id)."
+		  AND match_id = '".&quoteSQL($matchid)."'
+		  AND half = ".int($half_num)."
+		  AND end_status IS NOT NULL
+	");
+
 	# The aborted interval's length is the only forensic this daemon holds for
 	# what closed it early; the trigger itself is only in the game server's log.
 	&printEvent("KTP", "Match interval reopened: $matchid half $half_num on $map "
@@ -9732,8 +9743,6 @@ sub doEvent_KTPMatchEnd
 	# KTP: Flush all pending event queues and accumulators before aggregation
 	# With queue size 100, up to 100 kills could be in-memory when match ends
 	ktpRetryPendingFragMarkers(time(), $s_addr, $matchid);
-	%g_ktpEndedMatches = () if (scalar(keys %g_ktpEndedMatches) >= 512);
-	$g_ktpEndedMatches{$matchid} = 1;
 	flushEventTable("Frags");
 	flushEventTable("Teamkills");
 	flushEventTable("Suicides");

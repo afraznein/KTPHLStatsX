@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+### Fixed - a kill rebuilt in a half played after an earlier match end keeps its match
+
+Needs a daemon restart with no match live. No migration (it reads `ktp_matches.end_status`,
+migration 056, already applied in production).
+
+- A match counted as ended, for every server, once any `KTP_MATCH_END` had named it or it had a
+  total. Both are true while a moved match plays its second half on another server, and in overtime
+  or a replayed half under an id that already ended once. Kills rebuilt there were stored with no
+  match, so they were missing from that half and from the total.
+- The question is now asked of the half: it has ended when its `ktp_matches` row on that server has an
+  `end_status` other than `expired`. That survives a daemon restart, so the in-memory list of ended
+  matches is gone. `KTP_MATCH_END` still runs the match's held markers first, so those keep the tag.
+- A replayed half that is reopened also clears its `end_status`; it used to keep the reason the
+  aborted run ended until the next `KTP_MATCH_END`.
+- `selftest-frag-recovery.pl` now drives the shipped start, half-end and match-end handlers over a
+  normal match, a moved one, a restart between and during halves, overtime and a repeated id.
+
 ### Changed - the shot row accepts rewind flag bit 7
 
 Needs a daemon restart with no match live. No migration: `ktp_shot_events.rw_flags` is
@@ -44,9 +61,8 @@ Needs a daemon restart with no match live. No migration.
   `$KTP_FRAG_RECOVERY_GUARD_TTL`, since a resent marker can arrive minutes late, and a marker older
   than the memory is refused.
 - **A kill for a match whose end already ran is rebuilt untagged**, as a late kill line would
-  land, so it cannot sit in a match whose totals are already written. A match counts as ended
-  once `KTP_MATCH_END` has run in this process (it runs the match's held markers first, so those keep the tag), or when `ktp_match_stats` already holds its
-  totals row (`half = 0`), which also covers a restart. The journal line says so.
+  land, so it cannot sit in a match whose totals are already written. What counts as ended is in
+  the entry above. The journal line says so.
 - **Not rebuilt (refused as before, with the reason on `KTP_NO_ROW_MATCHED`):** the marker's weapon
   is `mortar` (DODX's unresolved slot), either player has left or resolves to another player id,
   the two are now on one team, the victim already has a death logged within 2 s,
