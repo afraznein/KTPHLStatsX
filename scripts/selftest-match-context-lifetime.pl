@@ -102,9 +102,11 @@ sub printAlarm { push(@alarms, join(' ', map { defined($_) ? $_ : '' } @_[0, 1])
 sub flushEventTable { return; }
 sub flushAccumulators { return; }
 our (@frag_retries);
-# Records whether the match already read as ended when its held markers ran.
+# Records whether the match already read as ended, or was already being
+# aggregated, when its held markers ran.
 sub ktpRetryPendingFragMarkers {
-    push(@frag_retries, [@_, (grep { /SET end_status/ } @sql) ? 'ended' : 'open']);
+    push(@frag_retries, [@_, (grep { /SET end_status/ } @sql) ? 'ended' : 'open',
+        (grep { /INSERT INTO ktp_match_stats/ } @sql) ? 'aggregated' : 'not aggregated']);
     return 0;
 }
 sub ktpPersistMatchScores { push(@persisted, [@_]); return $persist_return; }
@@ -406,6 +408,8 @@ is_deeply([map { [@{$_}[1, 2]] } @frag_retries], [[$A, $MID]],
     'a match end runs its held frag markers before it aggregates');
 is($frag_retries[0][3], 'open',
     'a match end drains its held markers while the match still reads as open, so they keep the match tag');
+is($frag_retries[0][4], 'not aggregated',
+    'and before any half is aggregated, so the rebuilt kills are in the totals');
 my ($status_sql) = grep { /SET end_status/ } @sql;
 like($status_sql // '', qr/SET end_status = 'cancelled'/, 'a cancel is stored as cancelled');
 like($status_sql // '', qr/WHERE match_id = '\Q$MID\E'\s+AND server_id = 42\s*$/s,

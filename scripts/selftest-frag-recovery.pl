@@ -91,7 +91,7 @@ our (%g_servers, %g_ktpMatchContext, %g_ktpRecentFrags, %g_ktpRecentFragsSwept,
      %g_maps_accum, @logged, @rejected, @table, $next_id, $player_minkills);
 our ($g_player_minkills) = (0);
 our (@g_ktpPendingFragMarkers, %g_ktpRecoveredFrags, %g_ktpRecoveredFragKeys, %g_ktpRoundMarks,
-     %g_ktpRecentDeaths, %g_ktpRecentDeathsSwept, %match_totals, @match_rows,
+     %g_ktpRecentDeaths, %g_ktpRecentDeathsSwept, %match_totals, @match_rows, $end_status_fails,
      %g_ktpScoreAccum, %g_ktpLastBoundaryAt, %g_ktpContextRebuildDone);
 our $KTP_REPLAY_REOPEN_MAX_AGE = 21600;
 
@@ -266,6 +266,7 @@ sub doQuery {
     }
     return FakeSth->new() if ($sql =~ /FROM ktp_damage_events/);
     if ($sql =~ /SELECT COALESCE\(end_status, ''\) AS end_status FROM ktp_matches/) {
+        return undef if ($end_status_fails);
         return FakeSth->new(map { $_->{end_status} // '' } match_rows_where($sql));
     }
     if ($sql =~ /SELECT (?:DISTINCT )?half FROM ktp_matches/) {
@@ -692,5 +693,16 @@ two_servers();
 start_half($A, '1st half');
 $match_rows[0]{end_status} = 'expired';
 is(tag_of_lost_kill($A, 1), $MID, 'an expired half was never aggregated, so its kill is tagged');
+
+# Not knowing whether the half ended must not tag a kill into written totals.
+two_servers();
+start_half($A, '1st half');
+{
+    local $end_status_fails = 1;
+    is(tag_of_lost_kill($A, 1), 'NULL', 'the end status cannot be read: the kill is stored untagged');
+}
+is(tag_of_lost_kill($A, 1), $MID, 'control: the same kill is tagged once it can be read');
+@match_rows = ();
+is(tag_of_lost_kill($A, 1), 'NULL', 'no ktp_matches row for the half: the kill is stored untagged');
 
 done_testing();
