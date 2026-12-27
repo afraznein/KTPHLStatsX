@@ -1,7 +1,7 @@
 -- ENGINE: mysql (hlstatsx on the data server -- NOT the Supabase editor)
 -- KTP HLStatsX Migration 043: (match_id, half, game_time) index on ktp_position_samples.
 --
--- STATUS: proposed, not applied.
+-- STATUS: APPLIED to production 2026-10-06.
 --
 -- Apply once as: sudo mysql hlstatsx < migrate_043_position_samples_time_index.sql
 -- Idempotent: the index is added only when information_schema says it is

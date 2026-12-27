@@ -71,11 +71,12 @@ copy, so a change that only adds lines can leave a CRLF checkout measurably smal
 ⚠️ **The startup banner does NOT tell you.** `HLstatsX:CE <version> starting…`
 reads `hlstats_Options.version` from the database — the **upstream** number
 (`1.7.0`), not this fork's `VERSION` (0.3.x). It does not change when you deploy.
-**Identify a build by md5 of `/opt/hlstatsx/scripts/hlstats.pl`**, never by the
-banner.
+**Identify a build by the md5 of each of `hlstats.pl`, `HLstats.plib` and
+`HLstats_EventHandlers.plib` in `/opt/hlstatsx/scripts/`**, never by the banner. The daemon
+loads all three and each carries KTP code, so one matching md5 does not identify the build.
 
 Take the path from the unit (`systemctl show hlstatsx -p ExecStart`), not from memory, and compare
-its md5 with `git show origin/<branch>:scripts/hlstats.pl | md5sum`. Git stores the blob with LF, like
+each md5 with `git show origin/<branch>:scripts/<file> | md5sum`. Git stores the blob with LF, like
 the deployed copy, so that comparison is exact. ⚠️ **`VERSION` and the changelog do not track
 behaviour** — builds that behave differently have shipped under one `VERSION` — so the md5 is the
 only identity.
@@ -173,7 +174,8 @@ indistinguishable from one that worked.
 At startup the daemon reads `information_schema.COLUMNS` once and raises one
 `KTP_SCHEMA_MISSING` alarm per column it writes that the database lacks (one per
 missing table). It still starts, so read the journal after a restart. The list
-lives in `ktpWrittenSchemaColumns`; `scripts/selftest-schema-columns.pl` fails
+lives in `ktpWrittenSchemaColumns`. `KTP_SCHEMA_UNCHECKED` means that read failed or saw none of the
+tables, so nothing was compared; it is not a pass. `scripts/selftest-schema-columns.pl` fails
 when a new INSERT or UPDATE names a column the list does not.
 
 The ordering extends past this repo: seed `hlstats_Actions` and reload the daemon
@@ -1873,6 +1875,11 @@ The engine's `killed` line has no sequence number, so a lost one opens no gap an
 The kill's `frag_context` marker is sequenced: when it finds no frag row, the daemon holds it briefly and then
 rebuilds the kill from it (`ktpRecoverLostFrag`, logged as `KTP_FRAG_RECOVERED`), or logs why it refused.
 
+- A rebuilt row's `eventTime` is the producer's `event_epoch`, not the receipt time, and nothing in the
+  table marks it as rebuilt. Only the journal line does.
+- `KTP_FRAG_RECOVERY_CONFLICT` means the late kill line then named a different killer. The rebuilt kill is
+  kept and the line is not stored; the journal names both killers.
+
 ## A hand-signal press with a NULL `match_id` is stored, and the migration-048 verify query cannot see it
 
 `signal_*` presses (migration 048) are written to `hlstats_Events_PlayerActions` even when the
@@ -1893,6 +1900,13 @@ because the arms move between periods. The external "Result 6" analysis in the c
 (`research/netcode-player-settings/`: a shift of 0.11 units per ms of shooter ping, and 28% of hits from
 shooters over 130 ms shifting at least a body width) pools both arms. Its query selects `server_id` and
 `rw_flags` but its analysis script reads neither, so split it by arm before citing either figure.
+
+## Two shot columns that read wrong across a deploy: `frame_gap` and `rw_flags` bit 7
+
+- `ktp_shot_events.frame_gap` (migration 058) is how late the server frame that ran the shot was, in
+  microseconds. NULL means no rewind record, or a producer or engine that does not send it, never "on time".
+- `rw_flags & 128` is set while `sv_unlag_percmd` is on. A 0 there also means a dodx that masked the bit, so
+  it proves "off" only for halves played on a dodx that passes it. Split a pooled figure on it, as on bit 5.
 
 ## `weaponstats` score is a cross-check, not a source
 

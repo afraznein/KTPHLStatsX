@@ -285,6 +285,10 @@ delta — deploying an upstream copy over either one silently removes the fix.
 
 **Prerequisites:** Perl 5.x with DBI, MySQL 8.0+, existing HLStatsX:CE installation, KTP Match Handler plugin.
 
+On the KTP data server do not copy over the live scripts: install each file with
+`ktp-install`, as the `service-dev` skill describes, so the deploy is recorded and
+the outgoing copy is kept. The commands below are for any other install.
+
 ```bash
 # Replace daemon scripts
 cp scripts/hlstats.pl /opt/hlstatsx/scripts/
@@ -299,22 +303,10 @@ for migration in sql/migrate_[0-9]*.sql; do
   mysql -u hlstatsx -p hlstatsx < "$migration"
 done
 
-# 016 and 017 must both complete before starting daemon 0.3.10 or deploying
-# the coordinated stats_logging.amxx producer. 018 must complete before that
-# daemon starts too -- without it the break-context UPDATE names a column that
-# does not exist (ERROR 1054) and the whole statement is lost. 020 is the same
-# kind of precondition for daemon 0.3.12 and its frag_context UPDATE.
-# 019 is a data correction and is not a daemon precondition. Its window has
-# closed and 020 supersedes it: from 0.3.12 the daemon writes 019's own
-# "all defaults" shape for an unusable payload while still claiming the row, so
-# the predicate no longer identifies a false claim. 019 is guarded on 020 and
-# becomes a no-op once 020 is applied -- which is why it stays in the loop.
-# 021 must complete before daemon 0.3.13 and stats_logging 1.17.0 are deployed.
-# 022 must complete before daemon 0.3.15 and stats_logging 1.18.0 (schema 22)
-# are deployed. KTPInfrastructure owns retention for both new ledgers.
-# 024 then 025 must complete before daemon 0.3.16 and stats_logging 1.19.0
-# (schema 23) are deployed. 025 is nullable for legacy rows but schema-23
-# authorization fails closed when explicit state or captured revision is absent.
+# Every migration must complete before the daemon starts: a write to a column the
+# database lacks fails inside MySQL and the event is lost. Startup logs
+# KTP_SCHEMA_MISSING for each written column that is absent. Update the daemon
+# before a producer that sends it new fields.
 
 # Restart daemon
 sudo systemctl restart hlstatsx
@@ -378,6 +370,10 @@ supplies `event_epoch`, that is the authoritative clock and the reason
 `producer_match_id`/`producer_half` exist — buffered delivery can cross a half
 boundary, so timed analytics belong on the producer fields, never the
 receipt-time ones.
+
+One exception: a kill rebuilt from its `frag_context` marker, because its log line
+was lost (`KTP_FRAG_RECOVERED` in the journal), is stamped at the producer's
+`event_epoch`. Rebuilt rows are not marked in the table.
 
 **`hlstats_Events_Statsme` half `0` is contaminated, not merely untagged.** It
 holds warmup and pub activity from every server, and the match-start flush can

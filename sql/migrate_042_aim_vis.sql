@@ -1,7 +1,7 @@
 -- ENGINE: mysql (hlstatsx on the data server -- NOT the Supabase editor)
 -- KTP HLStatsX Migration 042: aim-vs-transmission census (tier 2.7).
 --
--- STATUS: NOT APPLIED. Nothing writes this table yet, by design.
+-- STATUS: APPLIED to production 2026-10-05, before anything wrote the table.
 --
 -- DEPLOY ORDER: this migration, then the daemon, then the producer.
 --   Schema ahead of code is harmless; code ahead of schema is data loss.

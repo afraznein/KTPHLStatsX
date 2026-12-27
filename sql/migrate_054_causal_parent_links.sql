@@ -2,8 +2,8 @@
 -- KTP HLStatsX Migration 054: the two producer-observed causal parent links of a
 -- death group -- which half of it caused the other.
 --
--- STATUS: proposed, not applied. The production copy is staged separately for the
---   operator (see PROVENANCE); nobody re-runs an applied migration against
+-- STATUS: APPLIED to production 2026-11-05, from a separate copy (see PROVENANCE).
+--   Nobody re-runs an applied migration against
 --   production, so this file exists for a FRESH install and for Lane B.
 --
 -- Apply once as: sudo mysql hlstatsx < migrate_054_causal_parent_links.sql

@@ -1,7 +1,7 @@
 -- ENGINE: mysql (hlstatsx on the data server -- NOT the Supabase editor)
 -- KTP HLStatsX Migration 056: ktp_matches.end_status, the reason a match ended.
 --
--- STATUS: proposed, not applied.
+-- STATUS: APPLIED to production 2026-12-02.
 --
 -- Apply once as: sudo mysql hlstatsx < migrate_056_match_end_status.sql
 -- Idempotent: guarded on information_schema, so a second run is one catalog

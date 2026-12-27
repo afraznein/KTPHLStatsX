@@ -2,7 +2,7 @@
 -- KTP HLStatsX Migration 052: ktp_shot_miss_events, the record a shot that hit
 -- nobody leaves behind (stats_logging 1.37.0, capability `shot_miss`).
 --
--- STATUS: proposed, not applied.
+-- STATUS: APPLIED to production 2026-11-03.
 --
 -- Apply once as: sudo mysql hlstatsx < migrate_052_shot_miss_events.sql
 -- Idempotent: CREATE TABLE IF NOT EXISTS, so a second run is a no-op.

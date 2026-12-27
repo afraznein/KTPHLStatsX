@@ -1,7 +1,7 @@
 -- ENGINE: mysql (hlstatsx on the data server -- NOT the Supabase editor)
 -- KTP HLStatsX Migration 044: rejection_reasons on ktp_capture_health.
 --
--- STATUS: proposed, not applied.
+-- STATUS: APPLIED to production 2026-10-13.
 --
 -- Apply once as: sudo mysql hlstatsx < migrate_044_capture_health_rejection_reasons.sql
 -- Idempotent: the column is added only when information_schema says it is
