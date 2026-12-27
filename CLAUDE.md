@@ -749,6 +749,10 @@ fallback used to fire for a bare `KTP_MATCH_END` on the second server and overwr
 The two `UPDATE ktp_matches` statements after it stay filtered to this server on purpose.
 Covered by `scripts/selftest-relocated-match.pl`.
 
+A rebuilt kill is left untagged when its half has already ended, because the totals are written. Ask that of
+the half's own `ktp_matches.end_status` on that server (`ktpHalfHasEnded`), never of the match: a match moved
+between servers has ended, and has a `half = 0` total, on the first server while the second still plays it.
+
 ## `ktp_match_reports` is NOT one row per match — "rows below the current schema" counts HISTORY, not backlog
 
 *(2026-10-24, re-derived 2026-11-07.)* The table keeps roughly one row per match per schema

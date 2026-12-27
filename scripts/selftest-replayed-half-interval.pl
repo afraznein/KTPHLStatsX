@@ -172,11 +172,13 @@ is($proof, 'event-time-interval', 'proved against the persisted interval');
 # --- 2. the reopen itself -------------------------------------------------------
 is(reopen([closed_row()]), 'reopened',
     'a half re-entering on the same map, inside the session, is reopened');
-is(scalar(@sql), 1, 'with exactly one write');
+is(scalar(@sql), 2, 'with two writes: the interval, then the reason it had ended');
 like($sql[0], qr/UPDATE ktp_matches/, 'against the match row');
 like($sql[0], qr/SET end_time = NULL/, 'clearing only end_time');
 like($sql[0], qr/AND half = 1\b/, 'for that half alone');
 like($sql[0], qr/WHERE server_id = 42\b/, 'on that server alone');
+like($sql[1], qr/SET end_status = NULL\s+WHERE server_id = 42\s+AND match_id = '\Q$MATCH\E'\s+AND half = 1\s+AND end_status IS NOT NULL/,
+    'a half playing again no longer reads as ended');
 ok(scalar(grep { /Match interval reopened/ } @logged),
     'and the reopen is reported rather than silent');
 ok(scalar(grep { /the closed interval ran 8s/ } @logged),
@@ -247,10 +249,10 @@ sub match_start {
 }
 
 my @wrote = match_start([closed_row()]);
-is(scalar(@wrote), 2, 'a replayed half start issues the reopen and the upsert');
+is(scalar(@wrote), 3, 'a replayed half start issues the reopen, its status and the upsert');
 like($wrote[0], qr/SET end_time = NULL/,
     'the reopen runs FIRST -- after the upsert it would be reading its own write');
-like($wrote[1], qr/INSERT INTO ktp_matches/, 'and the upsert second');
+like($wrote[2], qr/INSERT INTO ktp_matches/, 'and the upsert last');
 
 @wrote = match_start([]);
 is(scalar(@wrote), 1, 'a first start writes only the row');

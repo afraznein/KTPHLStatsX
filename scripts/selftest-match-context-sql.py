@@ -51,7 +51,8 @@ sub constant_of {
 our (%g_servers, %g_ktpMatchContext, %g_ktpScoreAccum, %g_ktpContextRebuildDone,
      %g_ktpUnaggregatedReported, %g_ktpExpiredContext, $g_ktpUnaggregatedSeeded, $g_ktp_unaggregated_count,
      $s_addr, $KTP_CONTEXT_MAX_IDLE, $KTP_UNAGGREGATED_LOOKBACK, $KTP_UNAGGREGATED_SETTLE,
-     @emitted, @rows);
+     $KTP_REPLAY_REOPEN_MAX_AGE, @emitted, @rows);
+$KTP_REPLAY_REOPEN_MAX_AGE = constant_of('KTP_REPLAY_REOPEN_MAX_AGE');
 $KTP_CONTEXT_MAX_IDLE = constant_of('KTP_CONTEXT_MAX_IDLE');
 $KTP_UNAGGREGATED_LOOKBACK = constant_of('KTP_UNAGGREGATED_LOOKBACK');
 $KTP_UNAGGREGATED_SETTLE = constant_of('KTP_UNAGGREGATED_SETTLE');
@@ -63,6 +64,7 @@ $s_addr = 'A';
     package Rows;
     sub new { my ($c, $r) = @_; return bless({ r => [@$r] }, $c); }
     sub fetchrow_hashref { return shift(@{$_[0]->{r}}); }
+    sub fetchrow_array { return; }
     sub finish { return 1; }
 }
 sub quoteSQL { my ($v) = @_; $v =~ s/\\/\\\\/g; $v =~ s/'/\\'/g; return $v; }
@@ -75,7 +77,7 @@ sub execNonQuery { push(@emitted, [$tag, $_[0]]); return 1; }
     no strict 'vars';
     my $code = body_of('HLstats.plib', 'ktpValidMapName');
     $code .= body_of('hlstats.pl', $_) for qw(ktpRebuildMatchContext ktpReportUnaggregatedMatches
-        ktpCloseExpiredInterval ktpReviveExpiredContext ktpBoundaryEndSql ktpPersistMatchScores);
+        ktpHalfHasEnded ktpReopenReplayedHalfInterval ktpCloseExpiredInterval ktpReviveExpiredContext ktpBoundaryEndSql ktpPersistMatchScores);
     eval "$code\n1;" or die "lifted source did not compile: $@";
 }
 $tag = 'rebuild'; @rows = ();
@@ -87,6 +89,10 @@ ktpCloseExpiredInterval('A', 'fx-exp', 1, __EXPIRED_AT__);
 $tag = 'revive';
 %g_ktpExpiredContext = (A => { match_id => 'fx-exp', half_num => 1 });
 ktpReviveExpiredContext(1);
+$tag = 'ended'; @rows = ();
+ktpHalfHasEnded('fx-moved', __SERVER_ID__, 2);
+$tag = 'reopen'; @rows = ({ map_name => 'dod_anzio', start_epoch => 100, end_epoch => 200, now_epoch => 300 });
+ktpReopenReplayedHalfInterval('fx-moved', 'dod_anzio', 2, __SERVER_ID__);
 $tag = 'persist'; @rows = ({ player_id => 101 });
 %g_ktpScoreAccum = ('fx-done' => { 101 => { 1 => 7 } });
 ktpPersistMatchScores('fx-done', 1);
@@ -116,6 +122,8 @@ class LiftedShape(unittest.TestCase):
         self.assertEqual(len(STMTS.get("scan", [])), 1)
         self.assertEqual(len(STMTS.get("close", [])), 2)
         self.assertEqual(len(STMTS.get("revive", [])), 1)
+        self.assertEqual(len(STMTS.get("ended", [])), 1)
+        self.assertEqual(len(STMTS.get("reopen", [])), 3, "interval read, then its end and its status")
         self.assertEqual(len(STMTS.get("persist", [])), 2, "membership read, then the score write")
         self.assertEqual(len(STMTS.get("persist_again", [])), 2)
 
@@ -263,6 +271,21 @@ class Database(unittest.TestCase):
         self.sql(STMTS["revive"][0] + ";")
         self.assertEqual(self.sql("SELECT end_status FROM ktp_matches;"), "completed",
                          "control: a half that really ended is never reopened")
+
+    def test_ended_is_read_from_this_servers_half_and_a_replay_clears_it(self):
+        self.sql(half("fx-moved", 1, SERVER_ID + 1, "NOW() - INTERVAL 1 HOUR", end="NOW()", status="'relocated'"))
+        ended = STMTS["ended"][0] + ";"
+        self.assertEqual(self.sql(ended), "", "control: another server's half is not this one's")
+        self.sql(half("fx-moved", 2, SERVER_ID, "NOW() - INTERVAL 20 MINUTE"))
+        self.assertEqual(self.sql("SELECT COUNT(*) FROM (" + STMTS["ended"][0] + ") x WHERE end_status = '';"), "1",
+                         "the half being played here has a row and no end status")
+        self.sql("UPDATE ktp_matches SET end_time = NOW(), end_status = 'cancelled' WHERE half = 2;")
+        self.assertEqual(self.sql(ended), "cancelled")
+        self.sql(";\n".join(STMTS["reopen"][1:]) + ";")
+        self.assertEqual(self.sql("SELECT half, IFNULL(end_time, 'NULL'), end_status FROM ktp_matches "
+                                  "WHERE half = 2 AND end_status IS NULL;"), "2\tNULL\tNULL")
+        self.assertEqual(self.sql("SELECT end_status FROM ktp_matches WHERE half = 1;"), "relocated",
+                         "the other server's half keeps its status")
 
     def test_close_never_lands_before_the_start(self):
         self.sql(half("fx-exp", 1, SERVER_ID, f"FROM_UNIXTIME({EXPIRED_AT} + 5)"))
