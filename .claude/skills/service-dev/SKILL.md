@@ -53,9 +53,9 @@ This is HLStatsX:CE with a KTP delta grafted on, not a from-scratch daemon.
   byte-identical (md5) to `NomisCZ/hlstatsx-community-edition@0b5af096`.
   Never edit them — replace with a fresh copy from that ref or
   `/opt/hlstatsx/scripts/`, never a patch, or the fork stops being
-  rebasable. `deploy.ps1` never stages them; Lane B doesn't read them
-  either — `KTPInfrastructure/scripts/assemble_daemon_tree.sh` composes its
-  own copies independently.
+  rebasable. Lane B doesn't read them:
+  `KTPInfrastructure/scripts/assemble_daemon_tree.sh` composes its own copies
+  independently.
 
 ## Known landmines (don't reintroduce these)
 
@@ -184,10 +184,7 @@ guidance from `origin/main`. Detail: § Branches in `CLAUDE.md`.
 There's no compile step — this is interpreted Perl. Path is:
 1. Bump `VERSION`, add a `CHANGELOG.md` section, update the version line in
    `README.md`.
-2. `deploy.ps1` copies `scripts/*.pl`, `*.plib`, `sql/*.sql`, and docs into
-   the local staging tree `N:\Nein_\KTP DoD Server\hlstatsx` — this is a
-   local staging copy, **not** a push to the data server.
-3. Install each changed file on the data server (`<DATA_SERVER_IP>`) with
+2. Install each changed file on the data server (`<DATA_SERVER_IP>`) with
    `ktp-install`. Never SFTP straight over `/opt/hlstatsx/scripts/`: that leaves
    no deploy-manifest row, and `ktp-install --report` then calls the file
    `DRIFT`. Take the commit and md5 in a checkout, push those bytes to a staging
@@ -205,8 +202,8 @@ There's no compile step — this is interpreted Perl. Path is:
    ```
    It refuses if the staged bytes are not the commit's or the installed file is
    not the one you last saw, and it backs up the outgoing copy. It restarts
-   nothing. Install only after step 4 when the change needs a migration.
-4. Apply any new `sql/*.sql` migration against the `hlstatsx` database
+   nothing. Install only after step 3 when the change needs a migration.
+3. Apply any new `sql/*.sql` migration against the `hlstatsx` database
    *before* the daemon that writes to it. Schema ahead of code is inert; code
    ahead of schema loses data silently, because a write to a column or table
    that does not exist fails inside MySQL and the event is simply gone.
@@ -216,12 +213,12 @@ There's no compile step — this is interpreted Perl. Path is:
    each `ADD COLUMN` is a full rebuild under a write lock. The migrations are
    written one guarded `ALTER` per column for idempotency — combine them per
    table when you apply them, in an idle window.
-5. Reload or restart — **only with explicit operator permission in the current
+4. Reload or restart — **only with explicit operator permission in the current
    conversation.** `systemctl kill -s HUP hlstatsx` re-reads the database config
    and the per-game actions cache without dropping ingest, and is enough for a
    seeding or config change. A code change needs `systemctl restart`, which
    drops in-flight UDP: delivery is fire-and-forget, so a restart mid-half
    leaves the rest of that half untagged.
-6. Verify: `sudo journalctl -u hlstatsx -f | grep KTP_DEBUG` during a live or
+5. Verify: `sudo journalctl -u hlstatsx -f | grep KTP_DEBUG` during a live or
    test match to confirm events are being tagged with the expected
    `match_id`/`half_num`, and check for `SQL_ERROR` lines.

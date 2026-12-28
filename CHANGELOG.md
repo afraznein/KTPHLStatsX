@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Removed - `deploy.ps1`
+
+- It copied the scripts, SQL and docs to a folder on the workstation that nothing installs from. The data server
+  is updated with `ktp-install`, from the bytes on `main` (see the `service-dev` skill). Nothing to deploy.
+
 ### Fixed - a kill rebuilt in a half played after an earlier match end keeps its match
 
 Needs a daemon restart with no match live. No migration (it reads `ktp_matches.end_status`,
