@@ -502,6 +502,7 @@ always.
 - The base tables are **MyISAM**, so `ADD COLUMN` is a full table rebuild under a write lock, never MySQL
   8's instant add. `hlstats_Events_Frags` is ~1.29M rows / ~209MB. Batch all columns into **one** ALTER
   (the migrations issue them separately — nine rebuilds instead of one) and run it against an idle fleet.
+- **The next `ALTER` of `hlstats_Events_Frags` also adds `frag_rebuilt TINYINT(1) NOT NULL DEFAULT 0`** (ruled, not built), set by `ktpRecoverLostFrag`.
 - `eventTime` is **not indexed**; `match_id` and `id` are. Window by `id` or a date-bounded query times out.
 - `EMPTY` is reserved in MySQL 8 — `AS empty` fails with a 1064 that looks like a broken predicate.
 
