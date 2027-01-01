@@ -15,6 +15,7 @@
 # The shipped source is lifted and run, so a fix that is reverted or paraphrased
 # fails here:
 #   - ktpReopenReplayedHalfInterval   hlstats.pl
+#   - ktpHalfEndStatus                hlstats.pl
 #   - doEvent_KTPMatchStart           hlstats.pl   (call order against the upsert)
 #   - ktpResolveProducerEventContext  hlstats.pl   (the dropped-stream symptom)
 #   - parseHalfNumber                 hlstats.pl
@@ -94,6 +95,7 @@ my $lifted = body_of('HLstats.plib', 'ktpValidMapName')
     . body_of('hlstats.pl', 'ktpBoundaryTimeSql')
     . body_of('hlstats.pl', 'ktpBoundaryEndSql')
     . body_of('hlstats.pl', 'ktpReopenReplayedHalfInterval')
+    . body_of('hlstats.pl', 'ktpHalfEndStatus')
     . body_of('hlstats.pl', 'doEvent_KTPMatchStart')
     . body_of('hlstats.pl', 'ktpResolveProducerEventContext');
 eval "no strict 'vars';\n$lifted\n1;" or die "lifted source did not compile: $@";
@@ -114,8 +116,6 @@ unlike($lifted, qr/selftest_sentinel_not_in_source/,
 
 my $reopen_src = body_of('hlstats.pl', 'ktpReopenReplayedHalfInterval');
 like($reopen_src, qr/SET end_time = NULL/, 'the reopen clears end_time');
-unlike($reopen_src, qr/SET[^"]*start_time/,
-    'and never assigns start_time: the half owns events before the replay');
 
 # --- the measured signature -----------------------------------------------------
 # An eight-second interval in front of a half whose markers run twenty-two
@@ -174,7 +174,8 @@ is(reopen([closed_row()]), 'reopened',
     'a half re-entering on the same map, inside the session, is reopened');
 is(scalar(@sql), 2, 'with two writes: the interval, then the reason it had ended');
 like($sql[0], qr/UPDATE ktp_matches/, 'against the match row');
-like($sql[0], qr/SET end_time = NULL/, 'clearing only end_time');
+like($sql[0], qr/SET end_time = NULL\s+WHERE/,
+    'clearing only end_time: on the same map the half owns events before the replay');
 like($sql[0], qr/AND half = 1\b/, 'for that half alone');
 like($sql[0], qr/WHERE server_id = 42\b/, 'on that server alone');
 like($sql[1], qr/SET end_status = NULL\s+WHERE server_id = 42\s+AND match_id = '\Q$MATCH\E'\s+AND half = 1\s+AND end_status IS NOT NULL/,
@@ -213,6 +214,38 @@ is(reopen([closed_row(now_epoch => $START + $KTP_REPLAY_REOPEN_MAX_AGE)]),
     'reopened', 'exactly at the bound is still a replay');
 is(reopen([closed_row(now_epoch => $START + $KTP_REPLAY_REOPEN_MAX_AGE + 1)]),
     'closed interval predates this session', 'one second past it is not');
+
+# A replay on another map: the same match, closed without a result and restarted.
+# The row holds one map, so the map and the start move with the reopen; an
+# event-time stream stamped with the old map, or refused for it, is the harm.
+my $NEW_MAP = 'dod_halle';
+foreach my $status (qw(forcereset cancelled abandoned abandoned_pending
+        abandoned_1st_half abandoned_2nd_half abandoned_ot1)) {
+    is(reopen([closed_row(end_status => $status)], $NEW_MAP), 'reopened',
+        "a half closed as '$status' reopens on another map in the same session");
+    like($sql[0], qr/SET end_time = NULL, map_name = '$NEW_MAP', start_time = NOW\(\)\s+WHERE/,
+        'and its row takes the new map and the new start in one write');
+}
+ok(scalar(grep { /Match interval reopened/ && /on $NEW_MAP/ && /ran 8s on $MAP/ } @logged),
+    'the reopen names both maps');
+like($sql[1], qr/SET end_status = NULL/, 'and the old reason is cleared');
+
+foreach my $status (undef, '', 'completed', 'expired', 'unrecognised', 'score_unverified',
+        'test', 'not_abandoned', 'forcereset2') {
+    my $shown = defined($status) ? "'$status'" : 'NULL';
+    is(reopen([closed_row(end_status => $status)], $NEW_MAP),
+        'map disagrees with closed interval',
+        "end status $shown does not let another map take the row");
+    is(scalar(@sql), 0, 'and nothing is written');
+}
+
+is(reopen([closed_row(end_status => 'forcereset',
+        now_epoch => $START + $KTP_REPLAY_REOPEN_MAX_AGE + 1)], $NEW_MAP),
+    'closed interval predates this session',
+    'an abandoned half from another session stays refused on another map');
+is(scalar(@sql), 0, 'and nothing is written');
+is(reopen([closed_row(end_status => 'forcereset')], ''),
+    'map disagrees with closed interval', 'a start with no map never takes the row');
 
 # --- 4. refusals that are not about the bound -----------------------------------
 is(reopen([closed_row(end_epoch => $START - 1)]),

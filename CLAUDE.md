@@ -715,6 +715,11 @@ window's own bounds instead, which is a test the wrong order fails.
 
 ## `ktp_matches` is ONE ROW PER HALF — a "match count" off it is DOUBLE
 
+**A half can hold rows from before its `start_time`.** When a half is abandoned and replayed on another
+map under the same match id, the row takes the replay's map and start, and the abandoned attempt's rows
+stay under that match and half. Keep `event_epoch >= UNIX_TIMESTAMP(start_time)` to read the replay alone.
+A replay on the same map keeps the first `start_time`, so nothing separates those two.
+
 *(2026-09-14.)* There is no one-row-per-match table here. `ktp_matches` carries a row per half, so
 `count(*)` answers *how many halves*, and every naive match count is 2x.
 

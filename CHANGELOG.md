@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+### Fixed - a half abandoned on one map and replayed on another keeps its capture rows
+
+Needs a daemon restart with no match live. No migration (it reads `ktp_matches.end_status`,
+migration 056, already applied in production).
+
+- A 1.3 match id is built from the queue id and the server, so a match reset in its first half and
+  started again on another map has the same id and half. The reopen refused it because the map
+  differed, and every stream that is checked against the half's interval was dropped (#224).
+- It now reopens when the closed half started within one session and its `end_status` says it ended
+  without a result: `forcereset`, `cancelled` or an `abandoned` status. `completed`, `expired`,
+  `score_unverified` and a missing status are still refused, and so is a half from another session:
+  those are the shapes of a reused id, where the row belongs to another match.
+- The row takes the replay's map and start time. Rows were otherwise stamped with the old map or
+  refused for naming the new one, and the half's length would have included the map change.
+- **The abandoned attempt's rows stay under the same match and half**, as they do after a replay on
+  the same map. Their `event_epoch` is before the row's `start_time`. They still count in
+  `ktp_match_stats`, and where a stream is unique on `producer_sequence` they use up the first
+  numbers, so a replay loses about as many rows as the abandoned attempt stored.
+
 ### Removed - `deploy.ps1`
 
 - It copied the scripts, SQL and docs to a folder on the workstation that nothing installs from. The data server

@@ -77,7 +77,7 @@ sub execNonQuery { push(@emitted, [$tag, $_[0]]); return 1; }
     no strict 'vars';
     my $code = body_of('HLstats.plib', 'ktpValidMapName');
     $code .= body_of('hlstats.pl', $_) for qw(ktpRebuildMatchContext ktpReportUnaggregatedMatches
-        ktpHalfHasEnded ktpReopenReplayedHalfInterval ktpCloseExpiredInterval ktpReviveExpiredContext ktpBoundaryEndSql ktpPersistMatchScores);
+        ktpHalfHasEnded ktpReopenReplayedHalfInterval ktpHalfEndStatus ktpCloseExpiredInterval ktpReviveExpiredContext ktpBoundaryEndSql ktpPersistMatchScores);
     eval "$code\n1;" or die "lifted source did not compile: $@";
 }
 $tag = 'rebuild'; @rows = ();
@@ -93,6 +93,8 @@ $tag = 'ended'; @rows = ();
 ktpHalfHasEnded('fx-moved', __SERVER_ID__, 2);
 $tag = 'reopen'; @rows = ({ map_name => 'dod_anzio', start_epoch => 100, end_epoch => 200, now_epoch => 300 });
 ktpReopenReplayedHalfInterval('fx-moved', 'dod_anzio', 2, __SERVER_ID__);
+$tag = 'remap'; @rows = ({ map_name => 'dod_anzio', start_epoch => 100, end_epoch => 200, now_epoch => 300, end_status => 'forcereset' });
+ktpReopenReplayedHalfInterval('fx-remap', 'dod_halle', 1, __SERVER_ID__, 'FROM_UNIXTIME(__EXPIRED_AT__)');
 $tag = 'persist'; @rows = ({ player_id => 101 });
 %g_ktpScoreAccum = ('fx-done' => { 101 => { 1 => 7 } });
 ktpPersistMatchScores('fx-done', 1);
@@ -124,6 +126,7 @@ class LiftedShape(unittest.TestCase):
         self.assertEqual(len(STMTS.get("revive", [])), 1)
         self.assertEqual(len(STMTS.get("ended", [])), 1)
         self.assertEqual(len(STMTS.get("reopen", [])), 3, "interval read, then its end and its status")
+        self.assertEqual(len(STMTS.get("remap", [])), 4, "interval read, end status read, then the two writes")
         self.assertEqual(len(STMTS.get("persist", [])), 2, "membership read, then the score write")
         self.assertEqual(len(STMTS.get("persist_again", [])), 2)
 
@@ -286,6 +289,20 @@ class Database(unittest.TestCase):
                                   "WHERE half = 2 AND end_status IS NULL;"), "2\tNULL\tNULL")
         self.assertEqual(self.sql("SELECT end_status FROM ktp_matches WHERE half = 1;"), "relocated",
                          "the other server's half keeps its status")
+
+    def test_a_replay_on_another_map_moves_only_its_own_half(self):
+        self.sql("\n".join([
+            half("fx-remap", 1, SERVER_ID, "NOW() - INTERVAL 20 MINUTE", end="NOW()", status="'forcereset'"),
+            half("fx-remap", 2, SERVER_ID, "NOW() - INTERVAL 5 MINUTE", end="NOW()", status="'forcereset'"),
+            half("fx-other", 1, SERVER_ID, "NOW() - INTERVAL 5 MINUTE", end="NOW()", status="'forcereset'"),
+        ]))
+        self.assertEqual(self.sql(STMTS["remap"][1] + ";"), "forcereset")
+        self.sql(";\n".join(STMTS["remap"][2:]) + ";")
+        got = self.sql("SELECT match_id, half, map_name, UNIX_TIMESTAMP(start_time), IFNULL(end_time, 'NULL'), "
+                       "IFNULL(end_status, 'NULL') FROM ktp_matches WHERE end_time IS NULL;")
+        self.assertEqual(got, f"fx-remap\t1\tdod_halle\t{EXPIRED_AT}\tNULL\tNULL")
+        self.assertEqual(self.sql("SELECT COUNT(*) FROM ktp_matches WHERE map_name = 'dod_anzio' "
+                                  "AND end_status = 'forcereset';"), "2", "the other halves are untouched")
 
     def test_close_never_lands_before_the_start(self):
         self.sql(half("fx-exp", 1, SERVER_ID, f"FROM_UNIXTIME({EXPIRED_AT} + 5)"))

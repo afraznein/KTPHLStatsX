@@ -9133,13 +9133,14 @@ sub ktpBoundaryEndSql
 # stream in that half is dropped with nothing to recover the rows from.
 #
 # A reused match_id inheriting a stale interval is the other shape and must keep
-# failing closed, so a reopen is bounded by the map and by session age. Both
-# refusals are reported: a declined reopen is the collision shape, and until now
-# it looked exactly like a half that never had a row.
+# failing closed, so a reopen is bounded by session age, and another map only
+# replaces an attempt that was closed without a result. Every refusal is
+# reported, or it looks exactly like a half that never had a row.
 #
 sub ktpReopenReplayedHalfInterval
 {
-	my ($matchid, $map, $half_num, $server_id) = @_;
+	my ($matchid, $map, $half_num, $server_id, $start_sql) = @_;
+	$start_sql = "NOW()" if (!defined($start_sql));
 
 	return "no server context"
 		if (!defined($server_id) || $server_id !~ /^\d+$/);
@@ -9169,14 +9170,6 @@ sub ktpReopenReplayedHalfInterval
 			!defined($row->{now_epoch}) || $row->{now_epoch} !~ /^\d+$/ ||
 			$row->{end_epoch} < $row->{start_epoch});
 
-	# The DB collation is case-insensitive, so compare the map in Perl.
-	if (!defined($map) || !defined($row->{map_name}) || $row->{map_name} ne $map) {
-		&printEvent("KTP", "Declined to reopen $matchid half $half_num: the closed "
-			."interval is on '".(defined($row->{map_name}) ? $row->{map_name} : "")
-			."', not the starting map '".(defined($map) ? $map : "")."'", 1);
-		return "map disagrees with closed interval";
-	}
-
 	my $age = $row->{now_epoch} - $row->{start_epoch};
 	if ($age > $KTP_REPLAY_REOPEN_MAX_AGE) {
 		&printEvent("KTP", "Declined to reopen $matchid half $half_num: the closed "
@@ -9184,11 +9177,28 @@ sub ktpReopenReplayedHalfInterval
 		return "closed interval predates this session";
 	}
 
-	# Only end_time moves. Refreshing start_time would put the half's own earlier
-	# events outside their interval, which is the same loss by another route.
+	# On the same map only end_time moves: a fresh start_time would put the half's
+	# own earlier events outside their interval, the same loss by another route.
+	my $moved_sql = "";
+	my $old_map = defined($row->{map_name}) ? $row->{map_name} : "";
+	# The DB collation is case-insensitive, so compare the map in Perl.
+	if (!defined($map) || $map eq "" || $old_map ne $map) {
+		my $status = ktpHalfEndStatus($matchid, $server_id, $half_num);
+		if (!defined($map) || $map eq "" ||
+			$status !~ /^(?:forcereset|cancelled|abandoned(?:_[a-z0-9_]+)?)\z/) {
+			&printEvent("KTP", "Declined to reopen $matchid half $half_num: the closed "
+				."interval is on '$old_map', not the starting map '".(defined($map) ? $map : "")
+				."', and its end status '$status' does not say it was abandoned", 1);
+			return "map disagrees with closed interval";
+		}
+		# One row holds one map, so it describes the replay alone. The abandoned
+		# attempt's rows keep their own epochs, which now precede start_time.
+		$moved_sql = ", map_name = '".&quoteSQL($map)."', start_time = $start_sql";
+	}
+
 	my $rv = &execNonQuery("
 		UPDATE ktp_matches
-		SET end_time = NULL
+		SET end_time = NULL$moved_sql
 		WHERE server_id = ".int($server_id)."
 		  AND match_id = '".&quoteSQL($matchid)."'
 		  AND half = ".int($half_num)."
@@ -9210,8 +9220,25 @@ sub ktpReopenReplayedHalfInterval
 	# what closed it early; the trigger itself is only in the game server's log.
 	&printEvent("KTP", "Match interval reopened: $matchid half $half_num on $map "
 		."(replayed; the closed interval ran "
-		.($row->{end_epoch} - $row->{start_epoch})."s)", 1);
+		.($row->{end_epoch} - $row->{start_epoch})."s"
+		.($moved_sql ne "" ? " on $old_map" : "").")", 1);
 	return "reopened";
+}
+
+# Its own query, so a database without the column still reopens a same-map replay.
+sub ktpHalfEndStatus
+{
+	my ($matchid, $server_id, $half_num) = @_;
+	my $result = &doQuery("
+		SELECT end_status FROM ktp_matches
+		WHERE server_id = ".int($server_id)."
+		  AND match_id = '".&quoteSQL($matchid)."'
+		  AND half = ".int($half_num)."
+	");
+	return "" if (!$result);
+	my $row = $result->fetchrow_hashref();
+	$result->finish();
+	return (defined($row) && defined($row->{end_status})) ? $row->{end_status} : "";
 }
 
 # BEGIN KTP MATCH CONTEXT LIFETIME
@@ -9534,7 +9561,7 @@ sub doEvent_KTPMatchStart
 
 	# The upsert below cannot reopen a closed interval, so a half that comes
 	# round again needs that done first or it resolves no interval at all.
-	&ktpReopenReplayedHalfInterval($matchid, $map, $half_num, $server_id);
+	&ktpReopenReplayedHalfInterval($matchid, $map, $half_num, $server_id, $start_sql);
 
 	# Insert match record (no-op if already exists for this half — don't overwrite start_time)
 	&execNonQuery("
