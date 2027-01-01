@@ -16,6 +16,7 @@
 #   - ktpBoundaryTimeSql / ktpBoundaryEndSql   hlstats.pl
 #   - doEvent_KTPMatchStart / doEvent_KTPHalfEnd hlstats.pl
 #   - ktpReopenReplayedHalfInterval            hlstats.pl
+#   - ktpHalfEndStatus                         hlstats.pl
 #   - ktpResolveProducerEventContext           hlstats.pl   (the rejection itself)
 #   - getProperties, parseHalfNumber           hlstats.pl
 #   - ktpValidMapName                          HLstats.plib
@@ -127,6 +128,10 @@ sub execNonQuery {
         } elsif ($where =~ /end_time IS NULL/) {
             return '0E0' if (defined($row->{end}));
         }
+        if ($expr =~ s/\ANULL, map_name = '([^']*)', start_time = (.*)\z/NULL/s) {
+            $row->{map_name} = $1;
+            $row->{start} = eval_time($2, $row);
+        }
         $row->{end} = ($expr eq 'NULL') ? undef : eval_time($expr, $row);
         return 1;
     }
@@ -149,6 +154,10 @@ sub doQuery {
         return BoundaryFakeResult->new([]) if (!$row || !defined($row->{end}));
         return BoundaryFakeResult->new([{ map_name => $row->{map_name},
             start_epoch => $row->{start}, end_epoch => $row->{end}, now_epoch => $NOW }]);
+    }
+    if ($q =~ /SELECT end_status FROM ktp_matches.*AND half = (\d+)/s) {
+        my $row = $ROWS{"$m\x1e$1"};
+        return BoundaryFakeResult->new($row ? [{ end_status => $row->{end_status} }] : []);
     }
     if ($q =~ /start_time <= FROM_UNIXTIME\((\d+)\)/) {             # the resolver
         my $e = $1;
@@ -174,6 +183,7 @@ my $lifted = body_of('HLstats.plib', 'ktpValidMapName')
     . body_of('hlstats.pl', 'ktpBoundaryTimeSql')
     . body_of('hlstats.pl', 'ktpBoundaryEndSql')
     . body_of('hlstats.pl', 'ktpReopenReplayedHalfInterval')
+    . body_of('hlstats.pl', 'ktpHalfEndStatus')
     . body_of('hlstats.pl', 'doEvent_KTPMatchStart')
     . body_of('hlstats.pl', 'doEvent_KTPHalfEnd')
     . body_of('hlstats.pl', 'ktpResolveProducerEventContext');
@@ -326,6 +336,25 @@ is($ROWS{"$MATCH\x1e1"}{start}, $GO, 'a replay keeps the first start_time');
 ok(!defined($ROWS{"$MATCH\x1e1"}{end}), 'and is reopened');
 ok(scalar(grep { /Match interval reopened/ } @logged), 'and says so');
 is(resolve($GO + 1336, $GO + 1340), 'half 1', 'so a late event in the replay resolves');
+
+# The same match reset on one map and restarted on another: the replay's events
+# resolve to the map they were played on, and the abandoned attempt's do not.
+fresh();
+$ROWS{"$MATCH\x1e1"} = { map_name => 'dod_halle', start => $GO - 225, end => $GO - 111,
+    end_status => 'forcereset' };
+start_half('1st', $GO, $GO + 4);
+is($ROWS{"$MATCH\x1e1"}{map_name}, $MAP, 'a replay on another map takes the row');
+is($ROWS{"$MATCH\x1e1"}{start}, $GO, 'from the producer second it went live');
+is(resolve($GO, $GO + 5), 'half 1', 'so its go-live snapshot resolves');
+is(resolve($GO + 1204, $GO + 1210), 'half 1', 'and so does its last event');
+%g_ktpProducerContextCache = ();
+{
+    local $NOW = $GO + 10;
+    is((ktpResolveProducerEventContext($MATCH, 1, $GO + 5))[1], $MAP,
+        'under the map the replay is on');
+}
+like(resolve($GO - 200, $GO + 10), qr/found 0/,
+    'while an event of the abandoned attempt is outside the half');
 
 my $upsert = body_of('hlstats.pl', 'doEvent_KTPMatchStart');
 my ($on_dup) = ($upsert =~ /ON DUPLICATE KEY UPDATE(.*?)"\s*\)/s);
