@@ -68,7 +68,8 @@ my $shipped = join("\n",
     # The boundary handlers decide what "this match has ended" means, so they run too.
     (map { sub_of($source, $_) } qw(parseHalfNumber ktpMatchEndStatus ktpDamageExpr
         ktpBoundaryTimeSql ktpBoundaryEndSql ktpReopenReplayedHalfInterval
-        doEvent_KTPMatchStart doEvent_KTPHalfEnd doEvent_KTPMatchEnd)),
+        doEvent_KTPMatchStart doEvent_KTPHalfEnd doEvent_KTPMatchEnd
+        ktpHalfEndStatus)),
 );
 
 # The kill-line branch's own text, from the double-count guard to its doEvent_Frag.
@@ -204,6 +205,10 @@ sub match_rows_where {
         my ($col, $v) = ($1, $2);
         @rows = grep { $_->{$col} eq $v } @rows;
     }
+    if ($rest =~ s/\(end_status IS NULL OR end_status <> '(\w+)'\)//) {
+        my $kept = $1;
+        @rows = grep { !defined($_->{end_status}) || $_->{end_status} ne $kept } @rows;
+    }
     while ($rest =~ s/\b(end_time|end_status) IS (NOT )?NULL//) {
         my ($col, $not) = ($1, $2);
         @rows = grep { $not ? defined($_->{$col}) : !defined($_->{$col}) } @rows;
@@ -268,6 +273,9 @@ sub doQuery {
     if ($sql =~ /SELECT COALESCE\(end_status, ''\) AS end_status FROM ktp_matches/) {
         return undef if ($end_status_fails);
         return FakeSth->new(map { $_->{end_status} // '' } match_rows_where($sql));
+    }
+    if ($sql =~ /SELECT end_status FROM ktp_matches/) {
+        return FakeSth->new(map { { end_status => $_->{end_status} } } match_rows_where($sql));
     }
     if ($sql =~ /SELECT (?:DISTINCT )?half FROM ktp_matches/) {
         return FakeSth->new(map { { half => $_->{half} } }
@@ -688,6 +696,18 @@ end_half($A, '1st half');
 is(tag_of_lost_kill($A, 1), $MID, 'repeated id: and stays so until its own match end');
 end_match($A, 'completed');
 is(tag_of_lost_kill($A, 1), 'NULL', 'repeated id: which ends it');
+
+# A finished id typed again on another map and then reset must leave the finished match alone.
+two_servers();
+start_half($A, '1st half');
+end_half($A, '1st half');
+start_half($A, '2nd half');
+end_half($A, '2nd half');
+end_match($A, 'completed');
+on($A, sub { doEvent_KTPMatchStart($MID, 'dod_halle', '1st half', 2) });
+end_match($A, 'forcereset');
+is(join(',', map { $_->{end_status} // 'NULL' } @match_rows), 'completed,completed',
+    'retyped id: a reset does not turn the finished halves into abandoned ones');
 
 two_servers();
 start_half($A, '1st half');

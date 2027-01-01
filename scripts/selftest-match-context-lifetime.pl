@@ -412,7 +412,7 @@ is($frag_retries[0][4], 'not aggregated',
     'and before any half is aggregated, so the rebuilt kills are in the totals');
 my ($status_sql) = grep { /SET end_status/ } @sql;
 like($status_sql // '', qr/SET end_status = 'cancelled'/, 'a cancel is stored as cancelled');
-like($status_sql // '', qr/WHERE match_id = '\Q$MID\E'\s+AND server_id = 42\s*$/s,
+like($status_sql // '', qr/WHERE match_id = '\Q$MID\E'\s+AND server_id = 42\s+AND \(end_status IS NULL OR end_status <> 'completed'\)\s*$/s,
     'on every half row of the match on this server');
 is(scalar(grep { /INSERT INTO ktp_match_stats/ } @sql), 3,
     'and it is still aggregated: two halves and a total');

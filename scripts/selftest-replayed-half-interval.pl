@@ -226,8 +226,16 @@ foreach my $status (qw(forcereset cancelled abandoned abandoned_pending
     like($sql[0], qr/SET end_time = NULL, map_name = '$NEW_MAP', start_time = NOW\(\)\s+WHERE/,
         'and its row takes the new map and the new start in one write');
 }
-ok(scalar(grep { /Match interval reopened/ && /on $NEW_MAP/ && /ran 8s on $MAP/ } @logged),
-    'the reopen names both maps');
+ok(scalar(grep { /Match interval reopened/ && /on $NEW_MAP/ && /ran 8s on $MAP from epoch $START/ } @logged),
+    'the reopen names both maps, and the start it replaced');
+
+# The gate above trusts end_status, and a match end stamps every half of the id. One that
+# overwrote 'completed' would let a retyped id reset its way onto a finished match.
+my ($stamp) = (body_of('hlstats.pl', 'doEvent_KTPMatchEnd')
+    =~ /(UPDATE ktp_matches\s+SET end_status = .*?)"\);/s);
+ok(defined($stamp), 'control: the match end stamps end_status');
+like($stamp, qr/AND \(end_status IS NULL OR end_status <> 'completed'\)/,
+    'and never over a half that already completed');
 like($sql[1], qr/SET end_status = NULL/, 'and the old reason is cleared');
 
 foreach my $status (undef, '', 'completed', 'expired', 'unrecognised', 'score_unverified',
