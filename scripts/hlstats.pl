@@ -9134,7 +9134,8 @@ sub ktpBoundaryEndSql
 #
 # A reused match_id inheriting a stale interval is the other shape and must keep
 # failing closed, so a reopen is bounded by session age, and another map only
-# replaces an attempt that was closed without a result. Every refusal is
+# replaces a half whose match ended without a result. That includes a half 1
+# played to its end before half 2 was abandoned. Every refusal is
 # reported, or it looks exactly like a half that never had a row.
 #
 sub ktpReopenReplayedHalfInterval
@@ -9221,7 +9222,7 @@ sub ktpReopenReplayedHalfInterval
 	&printEvent("KTP", "Match interval reopened: $matchid half $half_num on $map "
 		."(replayed; the closed interval ran "
 		.($row->{end_epoch} - $row->{start_epoch})."s"
-		.($moved_sql ne "" ? " on $old_map" : "").")", 1);
+		.($moved_sql ne "" ? " on $old_map from epoch $row->{start_epoch}" : "").")", 1);
 	return "reopened";
 }
 
@@ -9932,11 +9933,14 @@ sub doEvent_KTPMatchEnd
 	");
 
 	# Its own statement, so a database without the column still closes the interval.
+	# A half already completed keeps that: a later reset under the same id would
+	# otherwise mark it abandoned, and a start on another map could take its row.
 	&execNonQuery("
 		UPDATE ktp_matches
 		SET end_status = '".quoteSQL(ktpMatchEndStatus($end_status))."'
 		WHERE match_id = '$q_matchid'
 		AND server_id = $server_id
+		AND (end_status IS NULL OR end_status <> 'completed')
 	");
 	$g_ktpLastBoundaryAt{$s_addr} = time();
 

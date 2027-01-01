@@ -14,6 +14,11 @@ migration 056, already applied in production).
   without a result: `forcereset`, `cancelled` or an `abandoned` status. `completed`, `expired`,
   `score_unverified` and a missing status are still refused, and so is a half from another session:
   those are the shapes of a reused id, where the row belongs to another match.
+- A match end no longer changes the status of a half already marked `completed`. Without that, an id
+  typed again after its match finished could be reset, which marked the finished halves `forcereset`
+  and let the next start on another map take their row.
+- A first half played to its end also qualifies when its second half was abandoned, because the match
+  has no result. The log line names the map and start time it replaced.
 - The row takes the replay's map and start time. Rows were otherwise stamped with the old map or
   refused for naming the new one, and the half's length would have included the map change.
 - **The abandoned attempt's rows stay under the same match and half**, as they do after a replay on
