@@ -85,6 +85,7 @@ our (%g_servers, %g_ktpMatchContext, %g_ktpLastBoundaryAt, %g_ktpContextRebuildD
 $KTP_CONTEXT_MAX_IDLE = constant_of('KTP_CONTEXT_MAX_IDLE');
 $KTP_REBUILT_CONTEXT_DEADLINE = constant_of('KTP_REBUILT_CONTEXT_DEADLINE');
 $KTP_LATE_HEADSHOT_WINDOW = constant_of('KTP_LATE_HEADSHOT_WINDOW');
+our $KTP_REPLAY_MOVED_START = constant_of('KTP_REPLAY_MOVED_START');
 $KTP_UNAGGREGATED_LOOKBACK = constant_of('KTP_UNAGGREGATED_LOOKBACK');
 $KTP_UNAGGREGATED_SETTLE = constant_of('KTP_UNAGGREGATED_SETTLE');
 $g_stdin = 0;
@@ -412,7 +413,7 @@ is($frag_retries[0][4], 'not aggregated',
     'and before any half is aggregated, so the rebuilt kills are in the totals');
 my ($status_sql) = grep { /SET end_status/ } @sql;
 like($status_sql // '', qr/SET end_status = 'cancelled'/, 'a cancel is stored as cancelled');
-like($status_sql // '', qr/WHERE match_id = '\Q$MID\E'\s+AND server_id = 42\s+AND \(end_status IS NULL OR end_status <> 'completed'\)\s*$/s,
+like($status_sql // '', qr/WHERE match_id = '\Q$MID\E'\s+AND server_id = 42\s+AND \(end_status IS NULL OR end_status NOT IN \('completed', 'score_unverified'\)\)\s*$/s,
     'on every half row of the match on this server');
 is(scalar(grep { /INSERT INTO ktp_match_stats/ } @sql), 3,
     'and it is still aggregated: two halves and a total');
@@ -451,7 +452,7 @@ run_match_end('cancelled', [], [1]);
 is(scalar(grep { /'\Q$MID\E', p\.playerId, 0,/ } @sql), 0,
     'a match moved off this server never aggregates half 0 over its total');
 is(scalar(grep { /'\Q$MID\E', p\.playerId, 1,/ } @sql), 1, 'it re-aggregates the half played elsewhere');
-like(join("\n", @queries), qr/SELECT DISTINCT half FROM ktp_matches\s+WHERE match_id = '\Q$MID\E'\s+ORDER/,
+like(join("\n", @queries), qr/SELECT DISTINCT half, .*? AS replay_start FROM ktp_matches\s+WHERE match_id = '\Q$MID\E'\s+ORDER/s,
     'found by a half list that is not filtered to this server');
 
 # --- 6. unaggregated matches are reported once each ------------------------------

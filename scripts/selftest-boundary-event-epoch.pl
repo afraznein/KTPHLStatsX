@@ -135,8 +135,9 @@ sub execNonQuery {
         $row->{end} = ($expr eq 'NULL') ? undef : eval_time($expr, $row);
         return 1;
     }
-    # Only the reason a match ended, which no boundary time depends on.
+    # The reason a match ended and its stored score: no boundary time depends on either.
     return '0E0' if ($q =~ /UPDATE ktp_matches\s+SET end_status = NULL\s/);
+    return '0E0' if ($q =~ /UPDATE ktp_match_stats\s+SET score = 0\s/);
     die "fake ktp_matches cannot execute: $q";
 }
 

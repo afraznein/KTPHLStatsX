@@ -1778,6 +1778,7 @@ our $KTP_RESEND_MIN_INTERVAL = 2;      # seconds between rcon calls per server
 our $KTP_REJECT_REASON_MAX_DISTINCT = 12;  # per (match, half, stream); the rest fold into "other"
 our $KTP_REJECT_REASON_MAX_LEN = 120;      # one normalised reason, before the column's own budget
 our $KTP_REPLAY_REOPEN_MAX_AGE = 21600;    # seconds; an interval older than one session is a reused id, not a replay
+our $KTP_REPLAY_MOVED_START = 30;          # seconds start_time must lead created_at to say a replay moved it
 our $KTP_BOUNDARY_EPOCH_MAX_LAG = 120;     # seconds a producer boundary may trail this clock; older is a replay, not a backlog
 our $KTP_BOUNDARY_EPOCH_MAX_LEAD = 2;      # seconds it may lead it; whole-second truncation alone gives one
 our $KTP_CONTEXT_MAX_IDLE = 1800;          # seconds with no line naming a server's match before its context is dropped
@@ -9217,6 +9218,14 @@ sub ktpReopenReplayedHalfInterval
 		  AND end_status IS NOT NULL
 	");
 
+	# A stored score is added to, so the abandoned attempt's would stay in the total.
+	&execNonQuery("
+		UPDATE ktp_match_stats
+		SET score = 0
+		WHERE match_id = '".&quoteSQL($matchid)."'
+		  AND half = ".int($half_num)."
+	") if ($moved_sql ne "");
+
 	# The aborted interval's length is the only forensic this daemon holds for
 	# what closed it early; the trigger itself is only in the game server's log.
 	&printEvent("KTP", "Match interval reopened: $matchid half $half_num on $map "
@@ -9718,6 +9727,8 @@ sub ktpRefreshLateHeadshots
 				AND m.server_id = $server_id AND m.half = f.half
 			WHERE f.serverId = $server_id AND f.killerId = $player_id
 				AND f.match_id IS NOT NULL
+				AND (TIMESTAMPDIFF(SECOND, m.created_at, m.start_time) <= $KTP_REPLAY_MOVED_START
+					OR f.eventTime >= m.start_time)
 				AND m.end_time >= DATE_SUB(NOW(), INTERVAL 30 SECOND)
 			GROUP BY f.match_id, f.half, f.killerId
 		) canonical ON canonical.match_id = ms.match_id
@@ -9778,16 +9789,22 @@ sub doEvent_KTPMatchEnd
 	flushAccumulators();
 
 	# Get all halves recorded for this match
+	# replay_start is set only for a half replayed on another map: its abandoned
+	# attempt's rows keep the same match and half, dated before it.
 	my @halves = ();
+	my %replay_start = ();
+	my $replay_start_sql = "IF(TIMESTAMPDIFF(SECOND, created_at, start_time) > $KTP_REPLAY_MOVED_START,
+		       start_time, NULL) AS replay_start";
 	my $q_matchid = quoteSQL($matchid);
 	my $result = &doQuery("
-		SELECT half FROM ktp_matches
+		SELECT half, $replay_start_sql FROM ktp_matches
 		WHERE match_id = '$q_matchid' AND server_id = $server_id
 		ORDER BY half
 	");
 	if ($result) {
 		while (my $row = $result->fetchrow_hashref()) {
 			push @halves, $row->{half};
+			$replay_start{$row->{half}} = $row->{replay_start};
 		}
 		$result->finish();
 	} else {
@@ -9802,13 +9819,14 @@ sub doEvent_KTPMatchEnd
 	# would overwrite that match's total, so aggregate its real halves instead.
 	if ($result && scalar(@halves) == 0) {
 		my $any_server = &doQuery("
-			SELECT DISTINCT half FROM ktp_matches
+			SELECT DISTINCT half, $replay_start_sql FROM ktp_matches
 			WHERE match_id = '$q_matchid'
 			ORDER BY half
 		");
 		if ($any_server) {
 			while (my $row = $any_server->fetchrow_hashref()) {
 				push @halves, $row->{half};
+				$replay_start{$row->{half}} = $row->{replay_start};
 			}
 			$any_server->finish();
 			@halves = (0) if (scalar(@halves) == 0);
@@ -9829,9 +9847,14 @@ sub doEvent_KTPMatchEnd
 	# capped at 100 per hit), shared with composite_v2.
 	my $aggregation_failed = 0;
 	foreach my $half_num (@halves) {
+		my ($since, $ledger_since) = ("", "");
+		if (defined($replay_start{$half_num}) && $replay_start{$half_num} =~ /^[0-9: -]+$/) {
+			$since = " AND eventTime >= '$replay_start{$half_num}'";
+			$ledger_since = " AND event_time >= '$replay_start{$half_num}'";
+		}
 		my $ledger = &doQuery("
 			SELECT 1 FROM ktp_damage_events
-			WHERE match_id = '$q_matchid' AND half = $half_num
+			WHERE match_id = '$q_matchid' AND half = $half_num$ledger_since
 			LIMIT 1
 		");
 		my $ledger_has_rows = 0;
@@ -9855,31 +9878,31 @@ sub doEvent_KTPMatchEnd
 			LEFT JOIN (
 				SELECT killerId, COUNT(*) as kills, SUM(headshot) as headshots
 				FROM hlstats_Events_Frags
-				WHERE match_id = '$q_matchid' AND half = $half_num
+				WHERE match_id = '$q_matchid' AND half = $half_num$since
 				GROUP BY killerId
 			) k ON p.playerId = k.killerId
 			LEFT JOIN (
 				SELECT victimId, COUNT(*) as deaths
 				FROM hlstats_Events_Frags
-				WHERE match_id = '$q_matchid' AND half = $half_num
+				WHERE match_id = '$q_matchid' AND half = $half_num$since
 				GROUP BY victimId
 			) d ON p.playerId = d.victimId
 			LEFT JOIN (
 				SELECT killerId, COUNT(*) as team_kills
 				FROM hlstats_Events_Teamkills
-				WHERE match_id = '$q_matchid' AND half = $half_num
+				WHERE match_id = '$q_matchid' AND half = $half_num$since
 				GROUP BY killerId
 			) tk ON p.playerId = tk.killerId
 			LEFT JOIN (
 				SELECT playerId, COUNT(*) as suicides
 				FROM hlstats_Events_Suicides
-				WHERE match_id = '$q_matchid' AND half = $half_num
+				WHERE match_id = '$q_matchid' AND half = $half_num$since
 				GROUP BY playerId
 			) s ON p.playerId = s.playerId
 			LEFT JOIN (
 				SELECT attacker_id AS playerId, SUM(damage_capped) as damage
 				FROM ktp_damage_events
-				WHERE match_id = '$q_matchid' AND half = $half_num
+				WHERE match_id = '$q_matchid' AND half = $half_num$ledger_since
 				GROUP BY attacker_id
 			) dmg ON p.playerId = dmg.playerId
 			WHERE mp.match_id = '$q_matchid'
@@ -9933,14 +9956,14 @@ sub doEvent_KTPMatchEnd
 	");
 
 	# Its own statement, so a database without the column still closes the interval.
-	# A half already completed keeps that: a later reset under the same id would
-	# otherwise mark it abandoned, and a start on another map could take its row.
+	# A half whose match was played out keeps that: a later reset under the same id
+	# would otherwise mark it abandoned, and a start on another map could take its row.
 	&execNonQuery("
 		UPDATE ktp_matches
 		SET end_status = '".quoteSQL(ktpMatchEndStatus($end_status))."'
 		WHERE match_id = '$q_matchid'
 		AND server_id = $server_id
-		AND (end_status IS NULL OR end_status <> 'completed')
+		AND (end_status IS NULL OR end_status NOT IN ('completed', 'score_unverified'))
 	");
 	$g_ktpLastBoundaryAt{$s_addr} = time();
 
