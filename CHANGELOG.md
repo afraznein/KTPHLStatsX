@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Fixed - a half replayed on another map is totalled from the replay alone
+
+Needs a daemon restart with no match live. No migration.
+
+- `ktp_match_stats` added the abandoned attempt's kills, deaths, headshots, team kills, suicides, damage
+  and score to the replay's. A half whose `start_time` was moved by a replay (it leads `created_at` by
+  more than 30 seconds) is now counted from `start_time`, the stored score is set back to 0 when the
+  half moves, and a late headshot refresh keeps the same floor. Every other half is counted as before.
+- A player who only played the abandoned attempt stays in `ktp_match_players` and gets a row of zeros.
+- A replay on the same map still counts both attempts: its `start_time` does not move.
+- A half marked `score_unverified` now keeps that status, as `completed` does. Its match was played to
+  the end, so a reset under the same id must not mark it abandoned and let another map take its row.
+
 ### Fixed - a half abandoned on one map and replayed on another keeps its capture rows
 
 Needs a daemon restart with no match live. No migration (it reads `ktp_matches.end_status`,
@@ -22,8 +35,7 @@ migration 056, already applied in production).
 - The row takes the replay's map and start time. Rows were otherwise stamped with the old map or
   refused for naming the new one, and the half's length would have included the map change.
 - **The abandoned attempt's rows stay under the same match and half**, as they do after a replay on
-  the same map. Their `event_epoch` is before the row's `start_time`. They still count in
-  `ktp_match_stats`, and where a stream is unique on `producer_sequence` they use up the first
+  the same map. Their `event_epoch` is before the row's `start_time`. Where a stream is unique on `producer_sequence` they use up the first
   numbers, so a replay loses about as many rows as the abandoned attempt stored.
 
 ### Removed - `deploy.ps1`

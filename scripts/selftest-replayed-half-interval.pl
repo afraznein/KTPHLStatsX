@@ -225,6 +225,8 @@ foreach my $status (qw(forcereset cancelled abandoned abandoned_pending
         "a half closed as '$status' reopens on another map in the same session");
     like($sql[0], qr/SET end_time = NULL, map_name = '$NEW_MAP', start_time = NOW\(\)\s+WHERE/,
         'and its row takes the new map and the new start in one write');
+    like($sql[2] // '', qr/UPDATE ktp_match_stats\s+SET score = 0\s+WHERE match_id = '\Q$MATCH\E'\s+AND half = 1\s*$/,
+        'and the abandoned score goes, because the replay adds to whatever is stored');
 }
 ok(scalar(grep { /Match interval reopened/ && /on $NEW_MAP/ && /ran 8s on $MAP from epoch $START/ } @logged),
     'the reopen names both maps, and the start it replaced');
@@ -234,8 +236,8 @@ ok(scalar(grep { /Match interval reopened/ && /on $NEW_MAP/ && /ran 8s on $MAP f
 my ($stamp) = (body_of('hlstats.pl', 'doEvent_KTPMatchEnd')
     =~ /(UPDATE ktp_matches\s+SET end_status = .*?)"\);/s);
 ok(defined($stamp), 'control: the match end stamps end_status');
-like($stamp, qr/AND \(end_status IS NULL OR end_status <> 'completed'\)/,
-    'and never over a half that already completed');
+like($stamp, qr/AND \(end_status IS NULL OR end_status NOT IN \('completed', 'score_unverified'\)\)/,
+    'and never over a half whose match was played out, scored or not');
 like($sql[1], qr/SET end_status = NULL/, 'and the old reason is cleared');
 
 foreach my $status (undef, '', 'completed', 'expired', 'unrecognised', 'score_unverified',

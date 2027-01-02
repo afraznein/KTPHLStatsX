@@ -51,7 +51,8 @@ sub constant_of {
 our (%g_servers, %g_ktpMatchContext, %g_ktpScoreAccum, %g_ktpContextRebuildDone,
      %g_ktpUnaggregatedReported, %g_ktpExpiredContext, $g_ktpUnaggregatedSeeded, $g_ktp_unaggregated_count,
      $s_addr, $KTP_CONTEXT_MAX_IDLE, $KTP_UNAGGREGATED_LOOKBACK, $KTP_UNAGGREGATED_SETTLE,
-     $KTP_REPLAY_REOPEN_MAX_AGE, @emitted, @rows);
+     $KTP_REPLAY_REOPEN_MAX_AGE, $KTP_REPLAY_MOVED_START, %g_ktpLastBoundaryAt, $ledger, @emitted, @rows);
+$KTP_REPLAY_MOVED_START = constant_of('KTP_REPLAY_MOVED_START');
 $KTP_REPLAY_REOPEN_MAX_AGE = constant_of('KTP_REPLAY_REOPEN_MAX_AGE');
 $KTP_CONTEXT_MAX_IDLE = constant_of('KTP_CONTEXT_MAX_IDLE');
 $KTP_UNAGGREGATED_LOOKBACK = constant_of('KTP_UNAGGREGATED_LOOKBACK');
@@ -64,12 +65,15 @@ $s_addr = 'A';
     package Rows;
     sub new { my ($c, $r) = @_; return bless({ r => [@$r] }, $c); }
     sub fetchrow_hashref { return shift(@{$_[0]->{r}}); }
-    sub fetchrow_array { return; }
+    sub fetchrow_array { return $main::ledger ? (1) : (); }
     sub finish { return 1; }
 }
 sub quoteSQL { my ($v) = @_; $v =~ s/\\/\\\\/g; $v =~ s/'/\\'/g; return $v; }
 sub printEvent { return 1; }
 sub printAlarm { return 1; }
+sub ktpRetryPendingFragMarkers { return 0; }
+sub flushEventTable { return 1; }
+sub flushAccumulators { return 1; }
 my $tag = '';
 sub doQuery { push(@emitted, [$tag, $_[0]]); return Rows->new([@rows]); }
 sub execNonQuery { push(@emitted, [$tag, $_[0]]); return 1; }
@@ -77,7 +81,8 @@ sub execNonQuery { push(@emitted, [$tag, $_[0]]); return 1; }
     no strict 'vars';
     my $code = body_of('HLstats.plib', 'ktpValidMapName');
     $code .= body_of('hlstats.pl', $_) for qw(ktpRebuildMatchContext ktpReportUnaggregatedMatches
-        ktpHalfHasEnded ktpReopenReplayedHalfInterval ktpHalfEndStatus ktpCloseExpiredInterval ktpReviveExpiredContext ktpBoundaryEndSql ktpPersistMatchScores);
+        ktpHalfHasEnded ktpReopenReplayedHalfInterval ktpHalfEndStatus ktpCloseExpiredInterval ktpReviveExpiredContext
+        ktpMatchEndStatus ktpDamageExpr doEvent_KTPMatchEnd ktpRefreshLateHeadshots ktpBoundaryEndSql ktpPersistMatchScores);
     eval "$code\n1;" or die "lifted source did not compile: $@";
 }
 $tag = 'rebuild'; @rows = ();
@@ -101,6 +106,14 @@ ktpPersistMatchScores('fx-done', 1);
 $tag = 'persist_again';
 %g_ktpScoreAccum = ('fx-done' => { 101 => { 1 => 5 } });
 ktpPersistMatchScores('fx-done', 1);
+$tag = 'late';
+ktpRefreshLateHeadshots(__SERVER_ID__, 101);
+%g_ktpScoreAccum = ();
+$ledger = 1;
+$tag = 'end_moved'; @rows = ({ half => 1, replay_start => '2027-01-10 01:20:00' });
+doEvent_KTPMatchEnd('fx-remap', 'dod_halle');
+$tag = 'end_plain'; @rows = ({ half => 1, replay_start => undef });
+doEvent_KTPMatchEnd('fx-remap', 'dod_halle');
 for my $e (@emitted) { print "-- KTP_STMT $e->[0]\n$e->[1];\n"; }
 """.replace("__SERVER_ID__", str(SERVER_ID)).replace("__EXPIRED_AT__", str(EXPIRED_AT))
 
@@ -126,7 +139,7 @@ class LiftedShape(unittest.TestCase):
         self.assertEqual(len(STMTS.get("revive", [])), 1)
         self.assertEqual(len(STMTS.get("ended", [])), 1)
         self.assertEqual(len(STMTS.get("reopen", [])), 3, "interval read, then its end and its status")
-        self.assertEqual(len(STMTS.get("remap", [])), 4, "interval read, end status read, then the two writes")
+        self.assertEqual(len(STMTS.get("remap", [])), 5, "interval read, end status read, the two writes, then the old score")
         self.assertEqual(len(STMTS.get("persist", [])), 2, "membership read, then the score write")
         self.assertEqual(len(STMTS.get("persist_again", [])), 2)
 
@@ -303,6 +316,75 @@ class Database(unittest.TestCase):
         self.assertEqual(got, f"fx-remap\t1\tdod_halle\t{EXPIRED_AT}\tNULL\tNULL")
         self.assertEqual(self.sql("SELECT COUNT(*) FROM ktp_matches WHERE map_name = 'dod_anzio' "
                                   "AND end_status = 'forcereset';"), "2", "the other halves are untouched")
+
+    def attempts(self):
+        """A half abandoned at 01:00 and replayed at 01:20, with a kill of each kind in both."""
+        self.sql("""
+            DROP TABLE IF EXISTS hlstats_Players, hlstats_Events_Frags, hlstats_Events_Teamkills,
+                hlstats_Events_Suicides, ktp_damage_events;
+            CREATE TABLE hlstats_Players (playerId INT) COLLATE utf8mb4_unicode_ci;
+            CREATE TABLE hlstats_Events_Frags (match_id VARCHAR(64), half TINYINT, serverId INT,
+                killerId INT, victimId INT, headshot TINYINT, eventTime DATETIME) COLLATE utf8mb4_unicode_ci;
+            CREATE TABLE hlstats_Events_Teamkills (match_id VARCHAR(64), half TINYINT, killerId INT, eventTime DATETIME) COLLATE utf8mb4_unicode_ci;
+            CREATE TABLE hlstats_Events_Suicides (match_id VARCHAR(64), half TINYINT, playerId INT, eventTime DATETIME) COLLATE utf8mb4_unicode_ci;
+            CREATE TABLE ktp_damage_events (match_id VARCHAR(64), half TINYINT, attacker_id INT,
+                damage_capped INT, event_time DATETIME) COLLATE utf8mb4_unicode_ci;
+            INSERT INTO hlstats_Players VALUES (101), (102);""")
+        self.sql(roster("fx-remap", 101) + roster("fx-remap", 102))
+        for at in ("2027-01-10 01:05:00", "2027-01-10 01:20:00"):
+            self.sql(f"""
+                INSERT INTO hlstats_Events_Frags VALUES ('fx-remap', 1, {SERVER_ID}, 101, 102, 1, '{at}');
+                INSERT INTO hlstats_Events_Teamkills VALUES ('fx-remap', 1, 101, '{at}');
+                INSERT INTO hlstats_Events_Suicides VALUES ('fx-remap', 1, 101, '{at}');
+                INSERT INTO ktp_damage_events VALUES ('fx-remap', 1, 101, 80, '{at}');""")
+        self.addCleanup(self.sql, "DROP TABLE hlstats_Players, hlstats_Events_Frags, hlstats_Events_Teamkills, "
+                                  "hlstats_Events_Suicides, ktp_damage_events;")
+
+    def totals(self, tag):
+        # Everything the match end wrote after reading the half list and the ledger.
+        self.sql(";\n".join(s for s in STMTS[tag] if not s.startswith("SELECT")) + ";")
+        return self.sql("SELECT half, kills, headshots, team_kills, suicides, damage FROM ktp_match_stats "
+                        "WHERE player_id = 101 ORDER BY half;").splitlines()
+
+    def test_a_moved_half_is_aggregated_from_its_replay_alone(self):
+        self.attempts()
+        self.sql("\n".join([
+            half("fx-remap", 1, SERVER_ID, "'2027-01-10 01:20:00'"),
+            half("fx-remap", 2, SERVER_ID, "'2027-01-10 01:45:00'"),
+            "UPDATE ktp_matches SET created_at = IF(half = 1, '2027-01-10 01:00:00', '2027-01-10 01:45:02');"]))
+        self.assertEqual(self.sql(STMTS["end_moved"][0] + ";").splitlines(),
+                         ["1\t2027-01-10 01:20:00", "2\tNULL"], "only the moved half has a floor")
+        self.assertEqual(self.totals("end_plain"), ["0\t2\t2\t2\t2\t160", "1\t2\t2\t2\t2\t160"],
+                         "control: without the floor both attempts count")
+        self.assertEqual(self.totals("end_moved"), ["0\t1\t1\t1\t1\t80", "1\t1\t1\t1\t1\t80"])
+
+    def test_a_late_headshot_refresh_keeps_the_floor(self):
+        self.attempts()
+        self.sql(half("fx-remap", 1, SERVER_ID, "'2027-01-10 01:20:00'", end="NOW()")
+                 + "UPDATE ktp_matches SET created_at = '2027-01-10 01:00:00';"
+                 + "INSERT INTO ktp_match_stats (match_id, player_id, half, headshots) VALUES ('fx-remap', 101, 1, 0);")
+        refresh = STMTS["late"][0] + ";"
+        self.sql(refresh)
+        self.assertEqual(self.sql("SELECT headshots FROM ktp_match_stats;"), "1")
+        self.sql("UPDATE ktp_matches SET created_at = start_time;")
+        self.sql(refresh)
+        self.assertEqual(self.sql("SELECT headshots FROM ktp_match_stats;"), "2", "control: an unmoved half counts all")
+
+    def test_a_moved_reopen_drops_only_that_halfs_stored_score(self):
+        self.sql("INSERT INTO ktp_match_stats (match_id, player_id, half, score) VALUES "
+                 "('fx-remap', 101, 1, 9), ('fx-remap', 101, 2, 4), ('fx-other', 101, 1, 3);")
+        self.sql(STMTS["remap"][4] + ";")
+        self.assertEqual(self.sql("SELECT match_id, half, score FROM ktp_match_stats ORDER BY match_id, half;").splitlines(),
+                         ["fx-other\t1\t3", "fx-remap\t1\t0", "fx-remap\t2\t4"])
+
+    def test_a_later_reset_cannot_relabel_a_played_out_match(self):
+        self.sql("\n".join(half("fx-remap", n, SERVER_ID, "NOW()", end="NOW()", status=s) for n, s in
+                           ((1, "'completed'"), (2, "'score_unverified'"), (3, "'expired'"), (4, "NULL"))))
+        stamp = [s for s in STMTS["end_plain"] if "SET end_status" in s][0].replace("'completed'\n", "'forcereset'\n", 1)
+        self.assertIn("= 'forcereset'", stamp)
+        self.sql(stamp + ";")
+        self.assertEqual(self.sql("SELECT end_status FROM ktp_matches ORDER BY half;").splitlines(),
+                         ["completed", "score_unverified", "forcereset", "forcereset"])
 
     def test_close_never_lands_before_the_start(self):
         self.sql(half("fx-exp", 1, SERVER_ID, f"FROM_UNIXTIME({EXPIRED_AT} + 5)"))

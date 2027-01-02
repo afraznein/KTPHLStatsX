@@ -205,9 +205,9 @@ sub match_rows_where {
         my ($col, $v) = ($1, $2);
         @rows = grep { $_->{$col} eq $v } @rows;
     }
-    if ($rest =~ s/\(end_status IS NULL OR end_status <> '(\w+)'\)//) {
-        my $kept = $1;
-        @rows = grep { !defined($_->{end_status}) || $_->{end_status} ne $kept } @rows;
+    if ($rest =~ s/\(end_status IS NULL OR end_status NOT IN \(([^)]*)\)\)//) {
+        my %kept = map { $_ => 1 } ($1 =~ /'(\w+)'/g);
+        @rows = grep { !defined($_->{end_status}) || !$kept{$_->{end_status}} } @rows;
     }
     while ($rest =~ s/\b(end_time|end_status) IS (NOT )?NULL//) {
         my ($col, $not) = ($1, $2);
@@ -277,7 +277,7 @@ sub doQuery {
     if ($sql =~ /SELECT end_status FROM ktp_matches/) {
         return FakeSth->new(map { { end_status => $_->{end_status} } } match_rows_where($sql));
     }
-    if ($sql =~ /SELECT (?:DISTINCT )?half FROM ktp_matches/) {
+    if ($sql =~ /SELECT (?:DISTINCT )?half, .*? AS replay_start FROM ktp_matches/s) {
         return FakeSth->new(map { { half => $_->{half} } }
             sort { $a->{half} <=> $b->{half} } match_rows_where($sql));
     }

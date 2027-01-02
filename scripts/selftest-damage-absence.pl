@@ -47,7 +47,7 @@ unlike($source, qr/COALESCE\(s\.suicides, 0\), COALESCE\(dmg\.damage, 0\), 0/,
 # Scoped to match AND half, or one captured half makes an uncaptured one look captured.
 like($source, qr/SELECT 1 FROM ktp_damage_events/,
      'the ledger is probed before choosing the expression');
-like($source, qr/WHERE match_id = '\$q_matchid' AND half = \$half_num\s*\n\s*LIMIT 1/,
+like($source, qr/WHERE match_id = '\$q_matchid' AND half = \$half_num(?:\$ledger_since)?\s*\n\s*LIMIT 1/,
      'the probe is scoped to match_id AND half');
 
 done_testing();

@@ -39,6 +39,8 @@ my $B = '127.0.0.1:27016';
 %g_servers = ($A => { id => 1 }, $B => { id => 2 });
 my $MID = 'KTP-1800000000-ATL1';
 
+our ($KTP_REPLAY_MOVED_START) = ($SRC =~ /^our \$KTP_REPLAY_MOVED_START\s*=\s*(\d+)\s*;/m);
+
 sub printEvent { push(@logged, join(' ', map { defined($_) ? $_ : '' } @_[0, 1])); return 1; }
 sub quoteSQL { my ($v) = @_; $v =~ s/\\/\\\\/g; $v =~ s/'/\\'/g; return $v; }
 sub flushEventTable { return; }
@@ -56,12 +58,12 @@ sub ktpPersistMatchScores { return 0; }
 
 sub doQuery {
     my ($q) = @_;
-    if ($q =~ /SELECT half FROM ktp_matches\s+WHERE match_id = '([^']*)' AND server_id = (\d+)/) {
+    if ($q =~ /SELECT half, .*? FROM ktp_matches\s+WHERE match_id = '([^']*)' AND server_id = (\d+)/s) {
         my ($m, $sid) = ($1, $2);
         return Rows->new([map { { half => $_->{half} } }
             sort { $a->{half} <=> $b->{half} } grep { $_->{match_id} eq $m && $_->{server_id} == $sid } @match_rows]);
     }
-    if ($q =~ /SELECT DISTINCT half FROM ktp_matches\s+WHERE match_id = '([^']*)'\s+ORDER/) {
+    if ($q =~ /SELECT DISTINCT half, .*? FROM ktp_matches\s+WHERE match_id = '([^']*)'\s+ORDER/s) {
         my $m = $1;
         my %seen = map { $_->{half} => 1 } grep { $_->{match_id} eq $m } @match_rows;
         return Rows->new([map { { half => $_ } } sort { $a <=> $b } keys %seen]);
